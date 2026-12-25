@@ -5,3 +5,14 @@ da-analizzare/
 CLAUDE.md
 .claude/
 _analysis/
+# Never publish: proprietary files, keys, personal test data
+*.dll
+*.pack
+*.jks
+*.keystore
+keystore.properties
+signing/
+local.properties
+benchmark_*.txt
+*.apk
+*.idsig

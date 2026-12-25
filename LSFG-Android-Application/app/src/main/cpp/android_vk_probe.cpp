@@ -150,6 +150,11 @@ int probe_shaders_on_device(const std::string &cacheDir) {
     int rejected = 0;
     for (uint32_t id : kAllResourceIds) {
         auto spirv = load_cached_spirv(cacheDir, id);
+        if (spirv.empty()) {
+            // No DXBC-translated cache (build without the DXBC compiler): validate the
+            // DLL's precompiled FP32 SPIR-V instead (resource id + 98).
+            spirv = load_cached_spirv(cacheDir, id + 98, ShaderCache::Fp32Spirv);
+        }
         if (spirv.empty() || (spirv.size() % 4) != 0) {
             LOGE("SPIR-V resource %u missing or malformed (%zu bytes)", id, spirv.size());
             destroy(vk);

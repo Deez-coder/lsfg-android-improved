@@ -15,7 +15,9 @@
 #include <vulkan/vulkan_core.h>
 
 #include <vector>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <array>
 
 #ifdef __ANDROID__
@@ -66,6 +68,13 @@ namespace LSFG_3_1 {
         void present(Vulkan& vk,
             int inSem, const std::vector<int>& outSem);
 
+        ///
+        /// Wait for the newest present to finish on the GPU.
+        ///
+        /// @return false if the context does not track this (not batched): wait for the device.
+        ///
+        bool wait(Vulkan& vk);
+
         // Trivially copyable, moveable and destructible
         Context(const Context&) = default;
         Context& operator=(const Context&) = default;
@@ -89,11 +98,31 @@ namespace LSFG_3_1 {
         };
         std::array<RenderData, 8> data;
 
+        // Batched path: the images used repeat with periods 2 and 3, so six command buffers cover
+        // every frame and are recorded once.
+        struct BatchedFrame {
+            Core::CommandBuffer cmd;
+            Core::Fence fence;
+            bool hasFence{false};
+            bool reusable{false};
+            bool pending{false};
+        };
+        std::array<BatchedFrame, 6> batched;
+        std::shared_ptr<VkQueryPool> timestamps; // two per batched frame, null if unsupported
+        size_t lastBatched{SIZE_MAX};
+
+        void presentBatched(Vulkan& vk);
+        void buildShaders(Vulkan& vk);
+        [[nodiscard]] size_t set(size_t pass) const { return this->gamma.size() == 1 ? 0 : pass; }
+        std::vector<Core::Image> flowOutputs(int which) const;
+
         Shaders::Mipmaps mipmaps;
         std::array<Shaders::Alpha, 7> alpha;
         Shaders::Beta beta;
-        std::array<Shaders::Gamma, 7> gamma;
-        std::array<Shaders::Delta, 3> delta;
+        // One set shared by all generated frames, or one per generated frame when batched, so that
+        // several frames (x3, x4) can be worked out side by side.
+        std::vector<std::array<Shaders::Gamma, 7>> gamma;
+        std::vector<std::array<Shaders::Delta, 3>> delta;
         Shaders::Generate generate;
     };
 

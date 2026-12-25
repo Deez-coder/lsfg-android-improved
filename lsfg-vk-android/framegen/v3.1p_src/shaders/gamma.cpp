@@ -16,7 +16,7 @@ using namespace LSFG_3_1P::Shaders;
 
 Gamma::Gamma(Vulkan& vk, std::array<std::array<Core::Image, 2>, 3> inImgs1,
         Core::Image inImg2,
-        std::optional<Core::Image> optImg)
+        std::optional<Core::Image> optImg, std::optional<size_t> onlyPass)
         : inImgs1(std::move(inImgs1)), inImg2(std::move(inImg2)),
           optImg(std::move(optImg)) {
     // create resources
@@ -71,6 +71,7 @@ Gamma::Gamma(Vulkan& vk, std::array<std::array<Core::Image, 2>, 3> inImgs1,
     // hook up shaders
     for (size_t pass_idx = 0; pass_idx < vk.generationCount; pass_idx++) {
         auto& pass = this->passes.emplace_back();
+        if (onlyPass.has_value() && *onlyPass != pass_idx) continue;
         pass.buffer = vk.resources.getBuffer(vk.device,
             static_cast<float>(pass_idx + 1) / static_cast<float>(vk.generationCount + 1),
             !this->optImg.has_value());

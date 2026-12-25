@@ -13,8 +13,14 @@
 
 #include <volk.h>
 
+// Testing tools (display-timing probe, per-stage output timers). Set by CMake; 0 in share builds.
+#ifndef LSFG_TEST_TOOLS
+#define LSFG_TEST_TOOLS 1
+#endif
+
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace lsfg_android {
@@ -45,6 +51,24 @@ struct VulkanSession {
     // Replaces the per-frame vkAllocateCommandBuffers + vkQueueWaitIdle +
     // vkFreeCommandBuffers pattern which cost ~0.5-1 ms of driver overhead
     // per submission.
+    // Serialises everything that touches the compute queue or the command
+    // pool of this device: vkQueueSubmit / vkQueuePresentKHR, recording into
+    // pool-owned command buffers, the ring state below. Needed because the
+    // optimised pipeline copies capture frames on the compute thread while the
+    // presenter thread blits output frames. Hold it only around record+submit;
+    // wait on fences OUTSIDE it.
+    std::mutex queueMu;
+
+    // Dedicated command buffer + fence for the per-frame capture copy, so the
+    // compute thread can wait on its own fence without sharing ring slots with
+    // the presenter.
+    VkCommandBuffer copyCb = VK_NULL_HANDLE;
+    VkFence copyFence = VK_NULL_HANDLE;
+    bool copyFenceArmed = false;
+
+    // True when the queue was created with VK_EXT_global_priority HIGH.
+    bool queueHighPriority = false;
+
     std::array<VkCommandBuffer, kCommandRingSize> ringCommandBuffers{};
     std::array<VkFence, kCommandRingSize> ringFences{};
     std::array<bool, kCommandRingSize> ringFenceArmed{};
@@ -92,6 +116,13 @@ struct VulkanSession {
     // lazily in setOutputSurface() once we have the ANativeWindow.
     bool hasSwapchain = false;
 
+    // VK_GOOGLE_display_timing (implemented by the Android loader on top of
+    // SurfaceFlinger's frame timestamps): tells us when a presented buffer
+    // actually reached the display. Used only by the benchmark to measure
+    // post -> on-screen latency. Null when the extension is unavailable.
+    bool hasDisplayTiming = false;
+    PFN_vkGetPastPresentationTimingGOOGLE pfnGetPastPresentationTimingGOOGLE = nullptr;
+
     bool initialized() const { return device != VK_NULL_HANDLE; }
 };
 
@@ -116,6 +147,10 @@ bool submitCommandRing(VulkanSession &vk, VkCommandBuffer cb, VkFence fence);
 // fence was never armed). Marks the fence as "pending reset" so the next
 // acquireCommandRing() call on that slot resets it.
 bool waitCommandRing(VulkanSession &vk, VkFence fence);
+
+// Choose, before create_session(), whether to request VK_EXT_global_priority
+// HIGH for the session's compute queue (default true, auto-falls back).
+void set_session_high_priority(bool enable);
 
 // Creates the persistent Vulkan instance + device with all extensions required
 // for AHardwareBuffer interop, FD export, and framegen integration.

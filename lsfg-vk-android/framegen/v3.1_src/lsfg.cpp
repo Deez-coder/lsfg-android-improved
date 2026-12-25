@@ -9,6 +9,7 @@
 #include "pool/shaderpool.hpp"
 #include "common/exception.hpp"
 #include "common/utils.hpp"
+#include "lsfg_tuning.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -39,7 +40,8 @@ void LSFG_3_1::initialize(uint64_t deviceUUID,
         .device{*instance, deviceUUID},
         .generationCount = generationCount,
         .flowScale = flowScale,
-        .isHdr = isHdr
+        .isHdr = isHdr,
+        .batched = LSFG_Tuning::batchedDispatch()
     });
     contexts = std::unordered_map<int32_t, Context>();
 
@@ -117,6 +119,10 @@ int32_t LSFG_3_1::createContextFromAHB(
 #ifdef __ANDROID__
 void LSFG_3_1::waitIdle() {
     if (!device.has_value()) return;
+    // Batched: wait for our own newest submission instead of asking the driver to drain everything.
+    bool waited = !contexts.empty();
+    for (auto& [id, context] : contexts) waited = context.wait(*device) && waited;
+    if (waited) return;
     vkDeviceWaitIdle(device->device.handle());
 }
 #endif

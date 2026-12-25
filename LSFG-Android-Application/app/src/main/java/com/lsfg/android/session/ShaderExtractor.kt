@@ -78,6 +78,7 @@ object ShaderExtractor {
         -2 -> "Lossless.dll is missing shaders this app needs. Update Lossless Scaling and try again."
         -3 -> "One of the shaders failed DXBC→SPIR-V translation. Your Lossless Scaling version may not be supported yet."
         -4 -> "Couldn't write translated shaders to the app's storage."
+        -5 -> "This Lossless.dll (Lossless Scaling 3.3 or newer) no longer includes the shader format this build can read. Use the Lossless.dll from an earlier version."
         -10 -> "No Vulkan loader on this device — LSFG needs Vulkan 1.1+."
         -11 -> "Extracted SPIR-V cache is missing files. Try re-extracting."
         -12 -> "This device's Vulkan driver rejected one of the shaders. Your GPU may not be compatible."

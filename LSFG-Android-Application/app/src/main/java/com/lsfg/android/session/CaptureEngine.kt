@@ -8,6 +8,7 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
@@ -291,7 +292,10 @@ class CaptureEngine(
 
         stopLsfgMode()
 
-        val t = HandlerThread("lsfg-capture-lsfg").also { it.start() }
+        // URGENT_DISPLAY: this thread only moves a buffer handle into native code, but every
+        // millisecond it waits for the CPU is a millisecond added to capture latency while
+        // the game is saturating the big cores.
+        val t = HandlerThread("lsfg-capture-lsfg", Process.THREAD_PRIORITY_URGENT_DISPLAY).also { it.start() }
         val h = Handler(t.looper)
         lsfgThread = t
         lsfgHandler = h
@@ -314,6 +318,10 @@ class CaptureEngine(
             val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
             try {
                 onCaptureFrameArrived()
+                // Capture delivery latency (compositor timestamp -> now), for the latency breakdown.
+                if (img.timestamp > 0L) {
+                    com.lsfg.android.benchmark.CaptureStats.record(System.nanoTime() - img.timestamp)
+                }
                 val hb = img.hardwareBuffer
                 if (hb != null) {
                     if (lsfgFrameLogCount < 8) {

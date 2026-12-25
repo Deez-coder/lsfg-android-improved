@@ -271,6 +271,69 @@ class LsfgPreferences(ctx: Context) {
         trustedOverlay = prefs.getBoolean(KEY_TRUSTED_OVERLAY, false),
     )
 
+    /** Settings a session must use: the saved ones, or what Auto setup is testing right now. */
+    fun loadForSession(): LsfgConfig {
+        val o = sessionOverride ?: return load()
+        return load().copy(
+            lsfgEnabled = true, multiplier = o.multiplier, flowScale = o.flowScale,
+            pacingPreset = o.pacing, targetFpsCap = 0,
+        )
+    }
+
+    val sessionCapturePercent: Int get() = sessionOverride?.capturePct ?: captureScalePercent
+
+    /**
+     * Master switch for the optimised native pipeline (import cache, compute/present
+     * split with the phase-locked scheduler, display-priority threads + ADPF, HIGH GPU
+     * queue priority). Off reproduces the original single-thread behaviour for A/B
+     * comparison. Kept outside [LsfgConfig] so existing call sites are unaffected.
+     */
+    var optimizedPipeline: Boolean
+        get() = prefs.getBoolean(KEY_OPT_PIPELINE, true)
+        set(value) { prefs.edit().putBoolean(KEY_OPT_PIPELINE, value).apply() }
+
+    /**
+     * Experimental: hand frames straight to the compositor on a layer of a SurfaceView (see
+     * surface_output.hpp) instead of drawing them through a TextureView. Skips the UI-thread /
+     * RenderThread hop, so frames should reach the screen about one refresh sooner. May break touch pass-through on some devices, hence off by default.
+     */
+    var directDisplay: Boolean
+        get() = prefs.getBoolean(KEY_DIRECT_DISPLAY, false)
+        set(value) { prefs.edit().putBoolean(KEY_DIRECT_DISPLAY, value).apply() }
+
+    /** Which test the Benchmark screen runs: the full sweep or the display-path A/B ("DISPLAY_AB"). */
+    var benchmarkDisplayAb: Boolean
+        get() = com.lsfg.android.BuildConfig.TEST_TOOLS && prefs.getBoolean(KEY_BENCH_DISPLAY_AB, false)
+        set(value) { prefs.edit().putBoolean(KEY_BENCH_DISPLAY_AB, value).apply() }
+
+    /** Native flag mask for the current preference (see OptimizationFlags). */
+    fun optimizationFlags(): Int =
+        benchmarkFlagsOverride
+            ?: if (!optimizedPipeline) 0
+            else com.lsfg.android.session.OptimizationFlags.ALL or
+                (if (useLsfg4) com.lsfg.android.session.OptimizationFlags.LSFG4 else 0) or
+                (if (directDisplay) com.lsfg.android.session.OptimizationFlags.SURFACE_CONTROL else 0)
+
+    /** LSFG 4 model (needs shaders from the Lossless Scaling 3.3 DLL). Off = LSFG 3.1. */
+    var useLsfg4: Boolean
+        get() = com.lsfg.android.BuildConfig.TEST_TOOLS && prefs.getBoolean(KEY_LSFG4, false)
+        set(value) { prefs.edit().putBoolean(KEY_LSFG4, value).apply() }
+
+    /** Benchmark screen: latency-tuning comparison instead of the full sweep. */
+    var benchmarkTuning: Boolean
+        get() = com.lsfg.android.BuildConfig.TEST_TOOLS && prefs.getBoolean(KEY_BENCH_TUNING, true)
+        set(value) { prefs.edit().putBoolean(KEY_BENCH_TUNING, value).apply() }
+
+    /**
+     * MediaProjection capture / framegen resolution as a percentage of the screen
+     * (50..100). GPU cost of the whole pipeline scales with pixel count, so this is
+     * the strongest lever for sustained performance on a hot or GPU-bound device.
+     * Output is upscaled to the screen by the existing blit. 100 = original.
+     */
+    var captureScalePercent: Int
+        get() = prefs.getInt(KEY_CAPTURE_SCALE, 100).coerceIn(50, 100)
+        set(value) { prefs.edit().putInt(KEY_CAPTURE_SCALE, value.coerceIn(50, 100)).apply() }
+
     fun getAutoEnabledApps(): Set<String> =
         decodeAutoEnabledApps(prefs.getString(KEY_AUTO_ENABLED_APPS, null))
 
@@ -363,13 +426,13 @@ class LsfgPreferences(ctx: Context) {
     fun setTrustedOverlay(value: Boolean) = prefs.edit().putBoolean(KEY_TRUSTED_OVERLAY, value).apply()
 
     companion object {
-        private const val FILE = "lsfg_prefs"
+        internal const val FILE = "lsfg_prefs"
         private const val KEY_DLL_URI = "dll_uri"
         private const val KEY_DLL_NAME = "dll_name"
         private const val KEY_SHADERS_READY = "shaders_ready"
-        private const val KEY_LSFG_ENABLED = "lsfg_enabled"
-        private const val KEY_MULTIPLIER = "multiplier"
-        private const val KEY_FLOW_SCALE = "flow_scale"
+        internal const val KEY_LSFG_ENABLED = "lsfg_enabled"
+        internal const val KEY_MULTIPLIER = "multiplier"
+        internal const val KEY_FLOW_SCALE = "flow_scale"
         private const val KEY_PERF = "performance"
         private const val KEY_HDR = "hdr"
         private const val KEY_ANTI_ARTIFACTS = "anti_artifacts"
@@ -401,8 +464,16 @@ class LsfgPreferences(ctx: Context) {
         private const val KEY_GPU_UPSCALE = "gpu_upscale_factor"
         private const val KEY_GPU_SHARPNESS = "gpu_sharpness"
         private const val KEY_GPU_STRENGTH = "gpu_strength"
-        private const val KEY_PACING_PRESET = "pacing_preset"
+        internal const val KEY_PACING_PRESET = "pacing_preset"
         private const val KEY_VSYNC_ALIGN = "vsync_alignment"
+        private const val KEY_OPT_PIPELINE = "opt_pipeline"
+        internal const val KEY_DIRECT_DISPLAY = "direct_display"
+        private const val KEY_BENCH_DISPLAY_AB = "bench_display_ab"
+        private const val KEY_BENCH_TUNING = "bench_tuning"
+        private const val KEY_LSFG4 = "use_lsfg4"
+        /** In-memory only: flag mask forced by a running benchmark, null otherwise. */
+        @Volatile var benchmarkFlagsOverride: Int? = null
+        internal const val KEY_CAPTURE_SCALE = "capture_scale_pct"
         private const val KEY_VSYNC_OVERRIDE = "vsync_refresh_override"
         private const val KEY_TARGET_FPS_CAP = "target_fps_cap"
         private const val KEY_EMA_ALPHA = "pacing_ema_alpha"
@@ -411,6 +482,23 @@ class LsfgPreferences(ctx: Context) {
         private const val KEY_QUEUE_DEPTH = "pacing_queue_depth"
         private const val KEY_AUTO_ENABLED_APPS = "auto_enabled_apps"
         private const val KEY_TRUSTED_OVERLAY = "trusted_overlay"
+
+        internal const val KEY_PRESET_OWNER = "preset_owner"
+
+        /** In-memory only: settings under test by Auto setup. Never written to the saved settings. */
+        @Volatile var sessionOverride: TuneSettings? = null
+
+        /** Everything that belongs to a per-app preset (how a game looks and runs, not app UI). */
+        internal val PRESET_KEYS: List<String> = listOf(
+            KEY_LSFG_ENABLED, KEY_MULTIPLIER, KEY_FLOW_SCALE, KEY_PERF, KEY_HDR, KEY_ANTI_ARTIFACTS,
+            KEY_FRAMEGEN_FP16, KEY_CAPTURE_SCALE, KEY_OPT_PIPELINE, KEY_DIRECT_DISPLAY, KEY_LSFG4,
+            KEY_NPU_POST, KEY_NPU_PRESET, KEY_NPU_UPSCALE, KEY_NPU_AMOUNT, KEY_NPU_RADIUS,
+            KEY_NPU_THRESHOLD, KEY_NPU_FP16, KEY_CPU_POST, KEY_CPU_PRESET, KEY_CPU_STRENGTH,
+            KEY_CPU_SATURATION, KEY_CPU_VIBRANCE, KEY_CPU_VIGNETTE, KEY_GPU_POST, KEY_GPU_STAGE,
+            KEY_GPU_METHOD, KEY_GPU_UPSCALE, KEY_GPU_SHARPNESS, KEY_GPU_STRENGTH, KEY_PACING_PRESET,
+            KEY_VSYNC_ALIGN, KEY_VSYNC_OVERRIDE, KEY_TARGET_FPS_CAP, KEY_EMA_ALPHA, KEY_OUTLIER_RATIO,
+            KEY_VSYNC_SLACK_MS, KEY_QUEUE_DEPTH,
+        )
 
         private fun decodeAutoEnabledApps(raw: String?): Set<String> {
             if (raw.isNullOrEmpty()) return emptySet()

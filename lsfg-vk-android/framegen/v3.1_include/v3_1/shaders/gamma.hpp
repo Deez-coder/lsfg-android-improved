@@ -35,7 +35,8 @@ namespace LSFG_3_1::Shaders {
         /// @throws LSFG::vulkan_error if resource creation fails.
         ///
         Gamma(Vulkan& vk, std::array<std::array<Core::Image, 4>, 3> inImgs1,
-            Core::Image inImg2, std::optional<Core::Image> optImg);
+            Core::Image inImg2, std::optional<Core::Image> optImg,
+            std::optional<size_t> onlyPass = std::nullopt);
 
         ///
         /// Dispatch the shaderchain.

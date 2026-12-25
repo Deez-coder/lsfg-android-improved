@@ -28,6 +28,22 @@ constexpr int kRenderLoopSessionFailed = -41;
 constexpr int kRenderLoopFramegenFailed = -42;
 constexpr int kRenderLoopBufferAlloc = -43;
 
+// Optimisation flags (setOptimizationFlags). Everything defaults to on; each can
+// be disabled independently to A/B against the original behaviour.
+constexpr uint32_t kOptImportCache = 1u << 0;  // cache AHB->VkImage imports, fence-based copy, no per-frame alloc
+constexpr uint32_t kOptPipeline    = 1u << 1;  // separate compute/present threads + phase-locked scheduler
+constexpr uint32_t kOptSched       = 1u << 2;  // display-priority threads + ADPF hint session
+constexpr uint32_t kOptQueuePrio   = 1u << 3;  // VK_EXT_global_priority HIGH on both Vulkan queues
+constexpr uint32_t kOptCycleLock   = 1u << 4;  // lock whole source cycles to the display tick grid
+constexpr uint32_t kOptBoost       = 1u << 5;  // tight ADPF target: ask for higher clocks (experimental, off)
+constexpr uint32_t kOptLsfg4       = 1u << 6;  // use the LSFG 4 engine when available (opt-in)
+constexpr uint32_t kOptBatched     = 1u << 7;  // LSFG 3.1: batch independent dispatches, one submit per frame
+constexpr uint32_t kOptGpuMem      = 1u << 8;  // generated frames in GPU-only (compressible) memory (experimental, off)
+constexpr uint32_t kOptSurfaceCtl  = 1u << 9;  // direct display through ASurfaceControl (needs a SurfaceView)
+constexpr uint32_t kOptAll = kOptImportCache | kOptPipeline | kOptSched | kOptQueuePrio | kOptCycleLock |
+                             kOptBatched;
+constexpr uint32_t kOptKnown = kOptAll | kOptBoost | kOptLsfg4 | kOptGpuMem | kOptSurfaceCtl;
+
 // Positive "soft" status: init succeeded but framegen is disabled (missing
 // extensions, shader load failure, FD export refused, …). The caller should
 // fall back to mirror mode — keep the overlay up, feed it the raw capture,
@@ -169,6 +185,41 @@ void setShizukuTimingEnabled(bool enabled);
 void reportShizukuTiming(int64_t timestampNs,
                          int64_t frameTimeNs,
                          int64_t pacingJitterNs);
+
+// Snapshot of optimised-pipeline counters for the benchmark. `out` needs >= 12 entries:
+// [late, staleDrops, thinned, gateTimeouts, playoutDelayNs, pipelineMode,
+//  sessionQueueHigh, framegenQueueHigh, adpfActive, importCacheHits, importCacheMisses, optFlags].
+// Returns 12, or 0 if `cap` is too small. Counters reset at every initRenderLoop.
+uint32_t getPipelineStats(int64_t *out, uint32_t cap);
+
+// Time (steady-clock ns) of the newest overlay post and the capture timestamp of its source frame.
+// Used by the benchmark to split latency into capture / pipeline / display stages. 0 = none yet.
+int64_t getLastPostNs();
+int64_t getLastPostCaptureNs();
+
+// Display timing (VK_GOOGLE_display_timing): when SurfaceFlinger actually put a presented buffer on
+// the display. Off by default; the benchmark turns it on. Samples are triples
+// [post->display ns, capture->display ns (-1 unknown), display present time ns], numbered from 0
+// since process start; readDisplayTiming copies entries [from, ...) and returns how many it wrote.
+void setDisplayTimingEnabled(bool enabled);
+// Present with MAILBOX (latest frame wins) instead of FIFO; takes effect when the swapchain is
+// next created. Set before the output surface is attached. Used for the SurfaceView path.
+void setDirectOutput(bool enabled);
+bool isDisplayTimingSupported();
+uint64_t getDisplayTimingCount();
+uint64_t getDisplayTimingSubmitted();
+uint32_t readDisplayTiming(uint64_t from, int64_t *out, uint32_t capEntries);
+// Diagnostics, 12 values: [supported, submitted, completed, queries, lastVkResult, rawReturned,
+// zeroPresentTime, noMatch, swapImagesCreated, swapImagesRequested, swapMinImages, extent (w<<32|h)].
+uint32_t getDisplayTimingDiag(int64_t *out, uint32_t cap);
+
+// Select optimisation flags (kOpt*). Latched when the next context is created.
+void setOptimizationFlags(uint32_t flags);
+
+// Feed one display vsync timestamp (Choreographer frame time, CLOCK_MONOTONIC
+// nanoseconds). Used to learn the real refresh period/phase so output posts
+// can be thinned to what the panel can show and (optionally) aligned to ticks.
+void reportVsync(int64_t frameTimeNs);
 
 double getAverageQueueMs();
 double getAverageLatencyMs();

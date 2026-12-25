@@ -196,6 +196,10 @@ fun AppPickerScreen(nav: NavHostController) {
                     itemsIndexed(filtered, key = { index, app -> "${app.packageName}#$index" }) { _, app ->
                         AppRow(app = app, onClick = {
                             prefs.setTargetPackage(app.packageName)
+                            // Show and edit that app's own preset, if it has one.
+                            if (!com.lsfg.android.session.LsfgForegroundService.sessionRunning) {
+                                com.lsfg.android.prefs.AppPresets(ctx).switchTo(app.packageName)
+                            }
                             refreshConfigState(prefs)
                             nav.popBackStack()
                         })

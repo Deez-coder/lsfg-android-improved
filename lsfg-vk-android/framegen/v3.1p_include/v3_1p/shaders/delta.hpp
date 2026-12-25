@@ -40,7 +40,8 @@ namespace LSFG_3_1P::Shaders {
             Core::Image inImg2,
             std::optional<Core::Image> optImg1,
             std::optional<Core::Image> optImg2,
-            std::optional<Core::Image> optImg3);
+            std::optional<Core::Image> optImg3,
+            std::optional<size_t> onlyPass = std::nullopt);
 
         ///
         /// Dispatch the shaderchain.
@@ -75,6 +76,9 @@ namespace LSFG_3_1P::Shaders {
         std::optional<Core::Image> optImg1, optImg2, optImg3;
         std::array<Core::Image, 3> tempImgs1;
         std::array<Core::Image, 2> tempImgs2;
+        // Scratch of the second half (shaders 6-10). Own images when batched so both halves can run
+        // side by side, else the same images as above.
+        std::array<Core::Image, 2> lateImgs1, lateImgs2;
         Core::Image outImg1, outImg2;
     };
 

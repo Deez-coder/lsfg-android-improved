@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/commandpool.hpp"
+#include "core/dispatchgraph.hpp"
 #include "core/fence.hpp"
 #include "core/semaphore.hpp"
 #include "core/device.hpp"
@@ -94,6 +95,16 @@ namespace LSFG::Core {
             std::optional<std::vector<uint64_t>> signalSemaphoreValues = std::nullopt);
 
         /// Get the state of the command buffer.
+        /// Begin a command buffer that may be submitted more than once and whose dispatches are
+        /// collected in a graph instead of being recorded one by one.
+        void beginDeferred();
+        /// Record the collected dispatches. Commands after this go straight to the buffer.
+        DispatchGraph::Stats flushDeferred();
+        /// The graph while dispatches are being collected, else null.
+        [[nodiscard]] DispatchGraph* deferred() const { return this->graph.get(); }
+        /// Allow submitting a buffer from beginDeferred() again. Its last submission must be done.
+        void rearm();
+
         [[nodiscard]] CommandBufferState getState() const { return *this->state; }
         /// Get the Vulkan handle.
         [[nodiscard]] auto handle() const { return *this->commandBuffer; }
@@ -106,6 +117,7 @@ namespace LSFG::Core {
         ~CommandBuffer() = default;
     private:
         std::shared_ptr<CommandBufferState> state;
+        std::shared_ptr<DispatchGraph> graph;
         std::shared_ptr<VkCommandBuffer> commandBuffer;
     };
 

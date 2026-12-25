@@ -58,5 +58,9 @@ Pipeline::Pipeline(const Core::Device& device, const ShaderModule& shader) {
 }
 
 void Pipeline::bind(const CommandBuffer& commandBuffer) const {
+    if (auto* graph = commandBuffer.deferred()) {
+        graph->setPipeline(this->handle(), this->getLayout());
+        return;
+    }
      vkCmdBindPipeline(commandBuffer.handle(), VK_PIPELINE_BIND_POINT_COMPUTE, *this->pipeline);
 }

@@ -38,7 +38,18 @@ target_compile_features(pe-parse PUBLIC cxx_std_17)
 # dxbc — DXVK's DXBC → SPIR-V translator (static lib). Upstream CMake is clean
 # enough to add_subdirectory without changes.
 # -----------------------------------------------------------------------------
-add_subdirectory("${LSFG_ROOT}/thirdparty/dxbc" "${CMAKE_BINARY_DIR}/dxbc" EXCLUDE_FROM_ALL)
+if(EXISTS "${LSFG_ROOT}/thirdparty/dxbc/CMakeLists.txt")
+    add_subdirectory("${LSFG_ROOT}/thirdparty/dxbc" "${CMAKE_BINARY_DIR}/dxbc" EXCLUDE_FROM_ALL)
+    # Reconfigure when the translator sources change; adding the folder alone is not noticed.
+    file(GLOB_RECURSE DXBC_WATCH CONFIGURE_DEPENDS "${LSFG_ROOT}/thirdparty/dxbc/src/*.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${DXBC_WATCH})
+    set(LSFG_HAVE_DXBC TRUE)
+else()
+    # Upstream PancakeTAS/dxbc no longer exists. Build without the DXBC->SPIR-V translator and
+    # rely on the precompiled SPIR-V that Lossless.dll ships (FP32 353..400 / FP16 304..351).
+    message(WARNING "thirdparty/dxbc missing: building with LSFG_NO_DXBC (precompiled SPIR-V only)")
+    set(LSFG_HAVE_DXBC FALSE)
+endif()
 
 # -----------------------------------------------------------------------------
 # framegen — the Vulkan frame-generation pipeline. Reused verbatim.
@@ -85,15 +96,42 @@ add_library(lsfg-android SHARED
     nnapi_postprocess.cpp
     cpu_postprocess.cpp
     crash_reporter.cpp
+    perf_hints.cpp
+    surface_output.cpp
 )
+
+if(NOT LSFG_HAVE_DXBC)
+    target_compile_definitions(lsfg-android PRIVATE LSFG_NO_DXBC=1)
+endif()
+
+# 1 = include the testing tools (display-timing probe, per-stage output timers); 0 = share build.
+if(NOT DEFINED LSFG_TEST_TOOLS)
+    set(LSFG_TEST_TOOLS 1)
+endif()
+target_compile_definitions(lsfg-android PRIVATE LSFG_TEST_TOOLS=${LSFG_TEST_TOOLS})
+
+# Optional LSFG 4 engine (AreChen/LSFG4-VK, GPL-3.0-only) as its own shared library, loaded with
+# dlopen. Left out of share builds until the app's licence wording is clarified with its author.
+set(LSFG4_DIR "${LSFG_ROOT}/../lsfg4-vk")
+if(LSFG_TEST_TOOLS AND EXISTS "${LSFG4_DIR}/CMakeLists.txt")
+    add_subdirectory("${LSFG4_DIR}" "${CMAKE_BINARY_DIR}/lsfg4" EXCLUDE_FROM_ALL)
+    add_library(lsfg4-android SHARED "${LSFG4_DIR}/android/lsfg4_android.cpp")
+    target_link_libraries(lsfg4-android PRIVATE LSFG4::Vulkan android)
+    set_target_properties(lsfg4-android PROPERTIES OUTPUT_NAME lsfg4)
+    target_include_directories(lsfg-android PRIVATE "${LSFG4_DIR}/android")
+    target_compile_definitions(lsfg-android PRIVATE LSFG_HAVE_LSFG4=1)
+endif()
 
 target_link_libraries(lsfg-android
     PRIVATE
         lsfg-vk-framegen
-        dxbc
         pe-parse
         volk
         ${log-lib}
         ${neuralnetworks-lib}
         android
+        sync
 )
+if(LSFG_HAVE_DXBC)
+    target_link_libraries(lsfg-android PRIVATE dxbc)
+endif()

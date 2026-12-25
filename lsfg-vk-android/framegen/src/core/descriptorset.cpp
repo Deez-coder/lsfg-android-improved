@@ -32,6 +32,8 @@ DescriptorSet::DescriptorSet(const Core::Device& device,
     if (res != VK_SUCCESS || descriptorSetHandle == VK_NULL_HANDLE)
         throw LSFG::vulkan_error(res, "Unable to allocate descriptor set");
 
+    this->accesses = std::make_shared<ImageAccesses>();
+
     /// store set in shared ptr
     this->descriptorSet = std::shared_ptr<VkDescriptorSet>(
         new VkDescriptorSet(descriptorSetHandle),
@@ -47,6 +49,10 @@ DescriptorSetUpdateBuilder DescriptorSet::update(const Core::Device& device) con
 
 void DescriptorSet::bind(const CommandBuffer& commandBuffer, const Pipeline& pipeline) const {
     VkDescriptorSet descriptorSetHandle = this->handle();
+    if (auto* graph = commandBuffer.deferred()) {
+        graph->setDescriptorSet(descriptorSetHandle, this->accesses);
+        return;
+    }
     vkCmdBindDescriptorSets(commandBuffer.handle(),
         VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getLayout(),
         0, 1, &descriptorSetHandle, 0, nullptr);
@@ -55,6 +61,9 @@ void DescriptorSet::bind(const CommandBuffer& commandBuffer, const Pipeline& pip
 // updater class
 
 DescriptorSetUpdateBuilder& DescriptorSetUpdateBuilder::add(VkDescriptorType type, const Image& image) {
+    auto& accesses = *this->descriptorSet->accesses;
+    (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? accesses.writes : accesses.reads)
+        .push_back(image.handle());
     this->entries.push_back({
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .dstSet = this->descriptorSet->handle(),

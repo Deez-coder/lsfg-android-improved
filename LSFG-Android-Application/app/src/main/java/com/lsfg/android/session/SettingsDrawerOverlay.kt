@@ -30,6 +30,8 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import com.lsfg.android.SHOW_IMAGE_QUALITY
+import com.lsfg.android.autotune.AutoTuneController
+import com.lsfg.android.prefs.AppPresets
 import com.lsfg.android.prefs.DrawerEdge
 import com.lsfg.android.prefs.GpuPostProcessingMethod
 import com.lsfg.android.prefs.GpuPostProcessingStage
@@ -290,6 +292,23 @@ class SettingsDrawerOverlay(
 
     // --- panel ---------------------------------------------------------------------------
 
+    private var presetView: TextView? = null
+
+    private fun updatePresetLine() {
+        val owner = AppPresets(ctx).owner
+        presetView?.text = when {
+            AutoTuneController.isActive -> "Auto setup is testing settings"
+            owner == null -> "Using: shared settings\nChanges here affect every game without its own settings."
+            else -> {
+                val name = runCatching {
+                    val pm = ctx.packageManager
+                    pm.getApplicationLabel(pm.getApplicationInfo(owner, 0)).toString()
+                }.getOrDefault(owner)
+                "Using: $name preset\nChanges here are saved for $name only."
+            }
+        }
+    }
+
     private fun buildPanel(): View {
         val prefs = LsfgPreferences(ctx)
         val initial = prefs.load()
@@ -344,6 +363,15 @@ class SettingsDrawerOverlay(
         }
         header.addView(closeBtn)
         panel.addView(header)
+
+        // Whose settings these are, so it is clear where a change made here ends up.
+        panel.addView(sectionSpacer(8))
+        panel.addView(TextView(ctx).apply {
+            setTextColor(COLOR_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            presetView = this
+        })
+        updatePresetLine()
 
         panel.addView(sectionSpacer(12))
 
@@ -672,6 +700,7 @@ class SettingsDrawerOverlay(
     }
 
     private fun expandWindow() {
+        updatePresetLine()
         val wm = hostWindowManager ?: return
         val r = root ?: return
         if (!r.isAttachedToWindow) return

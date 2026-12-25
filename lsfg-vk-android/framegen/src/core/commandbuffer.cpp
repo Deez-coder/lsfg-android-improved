@@ -54,10 +54,44 @@ void CommandBuffer::begin() {
     *this->state = CommandBufferState::Recording;
 }
 
+void CommandBuffer::beginDeferred() {
+    if (*this->state != CommandBufferState::Empty)
+        throw std::logic_error("Command buffer is not in Empty state");
+
+    const VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+    };
+    auto res = vkBeginCommandBuffer(*this->commandBuffer, &beginInfo);
+    if (res != VK_SUCCESS)
+        throw LSFG::vulkan_error(res, "Unable to begin command buffer");
+
+    this->graph = std::make_shared<DispatchGraph>();
+    *this->state = CommandBufferState::Recording;
+}
+
+DispatchGraph::Stats CommandBuffer::flushDeferred() {
+    if (!this->graph || *this->state != CommandBufferState::Recording)
+        throw std::logic_error("Command buffer is not collecting dispatches");
+
+    const auto stats = this->graph->record(*this->commandBuffer);
+    this->graph.reset();
+    return stats;
+}
+
+void CommandBuffer::rearm() {
+    if (*this->state != CommandBufferState::Submitted)
+        throw std::logic_error("Command buffer is not in Submitted state");
+    *this->state = CommandBufferState::Full;
+}
+
 void CommandBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z) const {
     if (*this->state != CommandBufferState::Recording)
         throw std::logic_error("Command buffer is not in Recording state");
 
+    if (this->graph) {
+        this->graph->dispatch(x, y, z);
+        return;
+    }
     vkCmdDispatch(*this->commandBuffer, x, y, z);
 }
 

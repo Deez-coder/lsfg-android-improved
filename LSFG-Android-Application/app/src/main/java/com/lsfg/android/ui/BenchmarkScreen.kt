@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,6 +29,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -68,6 +70,7 @@ fun BenchmarkScreen(nav: NavHostController) {
     }
 
     var lastError by remember { mutableStateOf<String?>(null) }
+    var tuningOnly by remember { mutableStateOf(prefs.benchmarkTuning) }
     // Polled controller state. We poll on a 200 ms cadence because the
     // controller has no Flow API — it stores a plain AtomicReference. 200 ms
     // is fine for a "remaining seconds" UI; the underlying sampling runs at
@@ -177,6 +180,35 @@ fun BenchmarkScreen(nav: NavHostController) {
                 }
             }
 
+            if (com.lsfg.android.BuildConfig.TEST_TOOLS) {
+            LsfgCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Latency tuning test",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Runs your current settings and changes one thing at a time: the previous engine, the faster " +
+                                "engine, GPU-only memory, direct display and, if its shaders are installed, LSFG 4. " +
+                                "About 8 minutes (10 with LSFG 4). Turn off for the full sweep.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = tuningOnly,
+                        onCheckedChange = {
+                            tuningOnly = it
+                            prefs.benchmarkTuning = it
+                        },
+                        enabled = controllerState !is BenchmarkController.State.Running,
+                    )
+                }
+            }
+            }
+
             // Live progress card while a benchmark is running.
             val running = controllerState as? BenchmarkController.State.Running
             if (running != null) {
@@ -205,7 +237,7 @@ fun BenchmarkScreen(nav: NavHostController) {
                     // FP32→FP16 transition mid-benchmark instead of guessing.
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "Precision: ${running.precision.label}",
+                        text = "Precision: ${running.precision.label} · Optimized pipeline: ${if (running.optimizedPipeline) "ON" else "OFF"}${running.pacingPreset?.let { " · Preset: $it" } ?: ""}${running.capturePct?.let { " · Capture: $it%" } ?: ""}${running.displayPath?.let { " · Display: ${it.label}" } ?: ""}",
                         style = MaterialTheme.typography.bodySmall,
                         color = LsfgPrimary,
                     )

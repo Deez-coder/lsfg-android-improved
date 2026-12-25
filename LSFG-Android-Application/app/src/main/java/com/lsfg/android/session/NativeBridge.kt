@@ -228,6 +228,87 @@ object NativeBridge {
         pacingJitterNs: Long,
     )
 
+    /**
+     * Selects which of the optimised-pipeline features the NEXT [initContext] enables
+     * (bit mask, see [OptimizationFlags]). 0 reproduces the original single-thread
+     * pipeline; use it to A/B against the optimised path.
+     */
+    external fun setOptimizationFlags(flags: Int)
+
+    /**
+     * Fills [out] (>= 14 longs) with optimised-pipeline counters for the benchmark:
+     * `[late, staleDrops, thinned, gateTimeouts, playoutDelayNs, pipelineMode,
+     *   sessionQueueHigh, framegenQueueHigh, adpfActive, importCacheHits, importCacheMisses, optFlags, framegenQueueStatus, vsyncPeriodNs]`.
+     * Returns 14 on success, 0 if [out] is too small.
+     */
+    external fun getPipelineStats(out: LongArray): Int
+
+    /** Steady-clock time (ns) of the newest overlay post, 0 if none yet. */
+    external fun getLastPostNs(): Long
+
+    /** Capture timestamp (ns) of the source frame the newest post belongs to, 0 if none yet. */
+    external fun getLastPostCaptureNs(): Long
+
+    /** Turns SurfaceFlinger display-timing collection on or off (benchmark only; off costs nothing). */
+    external fun setDisplayTimingEnabled(enabled: Boolean)
+
+    /** Present with MAILBOX (latest frame wins) when the picture layer is a SurfaceView. */
+    external fun setDirectOutput(enabled: Boolean)
+
+    /** True when the GPU stack provides VK_GOOGLE_display_timing (valid once a context exists). */
+    external fun isDisplayTimingSupported(): Boolean
+
+    /** Number of post -> on-screen samples collected so far (monotonic). */
+    external fun getDisplayTimingCount(): Long
+
+    /** Number of tagged presents submitted so far; compare with [getDisplayTimingCount] for coverage. */
+    external fun getDisplayTimingSubmitted(): Long
+
+    /**
+     * Fills [out] (>= 8 longs): `[supported, submitted, completed, queries, lastVkResult,
+     * rawReturned, zeroPresentTime, noMatch]`. Returns 8, or 0 if [out] is too small.
+     */
+    external fun getDisplayTimingDiag(out: LongArray): Int
+
+    /**
+     * Copies display-timing samples numbered [from] and up into [out], 3 longs each:
+     * `[post->display ns, capture->display ns (-1 unknown), display present time ns]`.
+     * Returns the number of samples written (at most `out.size / 3`).
+     */
+    external fun readDisplayTiming(from: Long, out: LongArray): Int
+
+    /**
+     * Feeds one display vsync timestamp (Choreographer frame time, nanoseconds) so the
+     * native presenter can learn the real refresh period and thin the output to what
+     * the panel can show.
+     */
+    external fun reportVsync(frameTimeNs: Long)
+
     /** Tears down the Vulkan context. Safe to call multiple times. */
     external fun destroyContext()
+}
+
+/** Bit mask for [NativeBridge.setOptimizationFlags]. Mirrors kOpt* in lsfg_render_loop.hpp. */
+object OptimizationFlags {
+    /** Cached AHardwareBuffer->VkImage imports and a fence-based capture copy. */
+    const val IMPORT_CACHE = 1
+    /** Separate compute/present threads with the phase-locked presentation scheduler. */
+    const val PIPELINE = 2
+    /** Display-priority native threads and an ADPF performance hint session. */
+    const val SCHED = 4
+    /** VK_EXT_global_priority HIGH on the capture-copy and framegen queues. */
+    const val QUEUE_PRIORITY = 8
+    /** Keep every source cycle on a fixed display-tick phase (even frame spacing). */
+    const val CYCLE_LOCK = 16
+    /** Tight ADPF target that asks for higher clocks. Experimental, not part of [ALL]. */
+    const val BOOST = 32
+    /** LSFG 4 engine instead of 3.1. Falls back to 3.1 when it cannot start. */
+    const val LSFG4 = 64
+    /** LSFG 3.1: independent dispatches share one barrier and one submit per frame. Same picture. */
+    const val BATCHED = 128
+    /** Generated frames live in GPU-only memory, which the driver may keep compressed. Experimental, not in [ALL]. */
+    const val GPU_MEMORY = 256
+    /** Direct display through ASurfaceControl. Only used with a SurfaceView; not part of [ALL]. */
+    const val SURFACE_CONTROL = 512
+    const val ALL = IMPORT_CACHE or PIPELINE or SCHED or QUEUE_PRIORITY or CYCLE_LOCK or BATCHED
 }

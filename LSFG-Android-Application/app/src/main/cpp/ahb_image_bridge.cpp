@@ -31,7 +31,7 @@ uint32_t vk_to_ahb_format(VkFormat fmt) {
     }
 }
 
-int wrap_ahb_in_vkimage(VulkanSession &vk, AhbImage &out) {
+int wrap_ahb_in_vkimage(VulkanSession &vk, AhbImage &out, bool storage = true, bool requireStorage = false) {
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(out.ahb, &desc);
 
@@ -70,6 +70,11 @@ int wrap_ahb_in_vkimage(VulkanSession &vk, AhbImage &out) {
         }
     }
 
+    if (requireStorage && (fmtProps.formatFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0) {
+        LOGI("GPU-only buffer cannot be a storage image here (features 0x%x)", fmtProps.formatFeatures);
+        return kErrAhbImageCreate;
+    }
+
     VkExternalMemoryImageCreateInfo extImageInfo{
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
@@ -87,7 +92,7 @@ int wrap_ahb_in_vkimage(VulkanSession &vk, AhbImage &out) {
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT
-               | VK_IMAGE_USAGE_STORAGE_BIT
+               | (storage ? VkImageUsageFlags{VK_IMAGE_USAGE_STORAGE_BIT} : 0)
                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -166,7 +171,7 @@ int try_export_opaque_fd(VulkanSession &vk, VkDeviceMemory mem) {
 } // namespace
 
 int createAhbImage(VulkanSession &vk, uint32_t w, uint32_t h,
-                   VkFormat fmt, AhbImage &out) {
+                   VkFormat fmt, AhbImage &out, AhbUse use) {
     out = {};
     out.format = fmt;
 
@@ -185,6 +190,10 @@ int createAhbImage(VulkanSession &vk, uint32_t w, uint32_t h,
     // through this memory may use a less optimal cache hierarchy, but for
     // our access pattern (one vkCmdCopyImage / vkCmdBlitImage per frame
     // followed by a CPU read) the savings outweigh the GPU-side cost.
+    // Buffers the CPU never touches skip it: CPU access rules out Adreno's compressed (UBWC) layout.
+    const uint64_t extra = use == AhbUse::CpuReadable ? AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+                         : use == AhbUse::Display     ? AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY
+                                                      : 0;
     AHardwareBuffer_Desc desc{
         .width = w,
         .height = h,
@@ -192,7 +201,7 @@ int createAhbImage(VulkanSession &vk, uint32_t w, uint32_t h,
         .format = ahbFormat,
         .usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
                | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT
-               | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+               | extra,
         .stride = 0,
         .rfu0 = 0,
         .rfu1 = 0,
@@ -203,7 +212,7 @@ int createAhbImage(VulkanSession &vk, uint32_t w, uint32_t h,
     }
     out.ownsAhb = true;
 
-    const int rc = wrap_ahb_in_vkimage(vk, out);
+    const int rc = wrap_ahb_in_vkimage(vk, out, use != AhbUse::Display, use == AhbUse::GpuOnly);
     if (rc != kOk) {
         destroyAhbImage(vk, out);
         return rc;

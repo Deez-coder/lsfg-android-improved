@@ -58,6 +58,8 @@ import androidx.navigation.NavHostController
 import com.lsfg.android.R
 import com.lsfg.android.SHOW_IMAGE_QUALITY
 import com.lsfg.android.prefs.CaptureSource
+import com.lsfg.android.autotune.AutoTuneController
+import com.lsfg.android.prefs.AppPresets
 import com.lsfg.android.prefs.LsfgPreferences
 import com.lsfg.android.session.CrashReporter
 import com.lsfg.android.session.LsfgForegroundService
@@ -228,6 +230,13 @@ fun HomeScreen(nav: NavHostController) {
     }
 
     val canStart = state.shadersReady && state.targetPackage != null
+
+    // Auto setup ended while this screen was rebuilt: go to its result.
+    LaunchedEffect(Unit) {
+        val st = AutoTuneController.state
+        val ended = st is AutoTuneController.State.Done || st is AutoTuneController.State.Failed
+        if (ended && !AutoTuneController.outcomeSeen) nav.navigate(Routes.APP_PRESETS)
+    }
     val a11yEnabled = PermissionsHelper.isAccessibilityServiceEnabled(ctx)
 
     Column(
@@ -485,6 +494,18 @@ fun HomeScreen(nav: NavHostController) {
             onClick = { nav.navigate(Routes.APP_PICKER) },
         )
 
+        val presets = remember(state) { AppPresets(ctx) }
+        val hasPreset = presets.has(state.targetPackage)
+        StepCard(
+            number = 3,
+            title = "Game preset & Auto setup",
+            subtitle = if (hasPreset) presets.summary(state.targetPackage!!)
+                else "Find the best settings for a game, or save your own",
+            status = if (hasPreset) StatusTone.Good else StatusTone.Neutral,
+            statusLabel = if (hasPreset) "Own" else "Shared",
+            onClick = { nav.navigate(Routes.APP_PRESETS) },
+        )
+
         val frameGenSummary = if (state.lsfgEnabled) {
             buildString {
                 append("Multiplier ${state.multiplier}× · flow ${"%.2f".format(state.flowScale)}")
@@ -496,7 +517,7 @@ fun HomeScreen(nav: NavHostController) {
             "Off — raw capture passthrough"
         }
         StepCard(
-            number = 3,
+            number = 4,
             title = stringResource(R.string.nav_framegen_pacing),
             subtitle = frameGenSummary,
             status = if (state.lsfgEnabled) StatusTone.Good else StatusTone.Neutral,
@@ -516,7 +537,7 @@ fun HomeScreen(nav: NavHostController) {
                 state.npuPostProcessingEnabled ||
                 state.cpuPostProcessingEnabled
             StepCard(
-                number = 4,
+                number = 5,
                 title = stringResource(R.string.nav_image_quality),
                 subtitle = imageQualitySummary,
                 status = if (imageQualityOn) StatusTone.Good else StatusTone.Neutral,
@@ -545,7 +566,7 @@ fun HomeScreen(nav: NavHostController) {
             if (state.fpsCounterEnabled) append(" · FPS")
         }
         StepCard(
-            number = if (SHOW_IMAGE_QUALITY) 5 else 4,
+            number = if (SHOW_IMAGE_QUALITY) 6 else 5,
             title = stringResource(R.string.nav_overlay_display),
             subtitle = overlayDisplaySummary,
             status = StatusTone.Neutral,
@@ -564,7 +585,7 @@ fun HomeScreen(nav: NavHostController) {
             stringResource(R.string.automatic_overlay_count_n, autoCount)
         }
         StepCard(
-            number = if (SHOW_IMAGE_QUALITY) 6 else 5,
+            number = if (SHOW_IMAGE_QUALITY) 7 else 6,
             title = stringResource(R.string.nav_automatic_overlay),
             subtitle = autoSubtitle,
             status = if (autoCount > 0) StatusTone.Good else StatusTone.Neutral,

@@ -196,6 +196,23 @@ fun ParamsFrameGenPacingScreen(nav: NavHostController) {
                     },
                 )
             }
+            if (com.lsfg.android.BuildConfig.TEST_TOOLS &&
+                remember { java.io.File(ctx.filesDir, "spirv/lsfg4.pack").exists() }) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                var lsfg4 by remember { mutableStateOf(prefs.useLsfg4) }
+                ToggleRow(
+                    icon = Icons.Filled.Speed,
+                    title = "LSFG 4 (experimental)",
+                    description = "Newer model: cleaner motion and less ghosting, but heavier on the GPU at x2, " +
+                        "so expect more delay and heat. Works at x2 to x4 and needs Optimized pipeline on. " +
+                        "Falls back to LSFG 3.1 if it cannot start. Applies at the next session start.",
+                    checked = lsfg4,
+                    onCheckedChange = {
+                        lsfg4 = it
+                        prefs.useLsfg4 = it
+                    },
+                )
+            }
         }
 
         // ---- Pacing -----------------------------------------------------------------
@@ -215,6 +232,55 @@ fun ParamsFrameGenPacingScreen(nav: NavHostController) {
                     " · FPS cap: ${if (state.targetFpsCap > 0) "${state.targetFpsCap}" else "none"}",
                 style = MaterialTheme.typography.bodySmall,
                 color = LsfgPrimary,
+            )
+
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            var optimized by remember { mutableStateOf(prefs.optimizedPipeline) }
+            ToggleRow(
+                icon = Icons.Filled.Speed,
+                title = "Optimized pipeline",
+                description = "Cached buffer imports, separate compute/present threads with a phase-locked " +
+                    "presentation scheduler, display-priority threads + ADPF hints and a HIGH-priority GPU queue. " +
+                    "Turn off to run the original single-thread pipeline. Applies at the next session start.",
+                checked = optimized,
+                onCheckedChange = {
+                    optimized = it
+                    prefs.optimizedPipeline = it
+                },
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            var direct by remember { mutableStateOf(prefs.directDisplay) }
+            ToggleRow(
+                icon = Icons.Filled.Speed,
+                title = "Direct display (lower delay)",
+                description = "Sends frames straight to the screen, skipping a step. About 7 ms less delay on a " +
+                    "Galaxy S24 Ultra; not tested on other phones. Turn it off if the picture looks wrong or " +
+                    "touches do not reach the game. Needs Optimized pipeline. Applies at the next session start.",
+                checked = direct,
+                onCheckedChange = {
+                    direct = it
+                    prefs.directDisplay = it
+                },
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            var scalePct by remember { mutableStateOf(prefs.captureScalePercent) }
+            ValueSlider(
+                title = "Capture resolution",
+                valueDisplay = "$scalePct%",
+                description = "Resolution MediaProjection captures and frame generation runs at (output is upscaled). " +
+                    "Lower = less GPU load, heat and battery; 100% = original. MediaProjection capture only. Applies at the next session start.",
+                value = scalePct.toFloat(),
+                range = 50f..100f,
+                steps = 4,
+                leadingIcon = Icons.Filled.OpenInFull,
+                onValueChange = {
+                    scalePct = it.toInt().coerceIn(50, 100)
+                    prefs.captureScalePercent = scalePct
+                },
             )
         }
 

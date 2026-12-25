@@ -10,10 +10,12 @@
 
 #include <pe-parse/parse.h>
 
+#ifndef LSFG_NO_DXBC
 #include <dxbc_modinfo.h>
 #include <dxbc_module.h>
 #include <dxbc_reader.h>
 #include <thirdparty/spirv.hpp>
+#endif
 
 #include <android/log.h>
 
@@ -78,13 +80,6 @@ int on_resource(void *userData, const peparse::resource &res) {
     return 0;
 }
 
-struct BindingOffsets {
-    uint32_t bindingIndex{};
-    uint32_t bindingOffset{};
-    uint32_t setIndex{};
-    uint32_t setOffset{};
-};
-
 // SPIR-V header layout: [magic][version][generator][bound][schema]
 // Vulkan 1.1 supports up to SPIR-V 1.3 (0x00010300). The dxvk compiler
 // targets SPIR-V 1.6 which Mali rejects at JIT compilation time. Patch the
@@ -93,6 +88,17 @@ void cap_spirv_version(std::vector<uint8_t> &spirv) {
     if (spirv.size() < 20) return;
     uint32_t ver;
     std::memcpy(&ver, spirv.data() + 4, 4);
+    // A module declaring VulkanMemoryModel is only legal at 1.3 with an extra extension, and 1.4+
+    // entry points list all globals. Our translator targets SPIR-V 1.5 and only VMM-capable
+    // (Vulkan 1.2+) devices can run it, so leave those modules alone.
+    if (ver <= 0x00010500u) {
+        std::vector<uint32_t> w(spirv.size() / 4);
+        std::memcpy(w.data(), spirv.data(), w.size() * 4);
+        for (size_t i = 5; i < w.size() && (w[i] & 0xFFFFu) == 17u /*OpCapability*/; i += w[i] >> 16) {
+            if ((w[i] >> 16) != 2 || i + 1 >= w.size()) break;
+            if (w[i + 1] == 5345u /*VulkanMemoryModel*/) return;
+        }
+    }
     if (ver > 0x00010300u) {
         ver = 0x00010300u;
         std::memcpy(spirv.data() + 4, &ver, 4);
@@ -259,52 +265,21 @@ bool rewrite_spirv_bindings_dense(std::vector<uint8_t> &spirv) {
     return true;
 }
 
+#ifndef LSFG_NO_DXBC
 std::vector<uint8_t> translate_dxbc_to_spirv(const std::vector<uint8_t> &bytecode) {
     dxvk::DxbcReader reader(reinterpret_cast<const char *>(bytecode.data()), bytecode.size());
     dxvk::DxbcModule module(reader);
-    const dxvk::DxbcModuleInfo info{};
+    dxvk::DxbcModuleInfo info{};
+    info.spirvMinor = 5;  // SPIR-V 1.5 = Vulkan 1.2
     auto code = module.compile(info, "CS");
-
-    std::vector<BindingOffsets> bindingOffsets;
-    std::vector<uint32_t> varIds;
-    for (auto ins : code) {
-        if (ins.opCode() == spv::OpDecorate) {
-            if (ins.arg(2) == spv::DecorationBinding) {
-                const uint32_t varId = ins.arg(1);
-                bindingOffsets.resize(std::max(bindingOffsets.size(), size_t(varId + 1)));
-                bindingOffsets[varId].bindingIndex = ins.arg(3);
-                bindingOffsets[varId].bindingOffset = ins.offset() + 3;
-                varIds.push_back(varId);
-            }
-            if (ins.arg(2) == spv::DecorationDescriptorSet) {
-                const uint32_t varId = ins.arg(1);
-                bindingOffsets.resize(std::max(bindingOffsets.size(), size_t(varId + 1)));
-                bindingOffsets[varId].setIndex = ins.arg(3);
-                bindingOffsets[varId].setOffset = ins.offset() + 3;
-            }
-        }
-        if (ins.opCode() == spv::OpFunction) {
-            break;
-        }
-    }
-
-    std::vector<BindingOffsets> validBindings;
-    for (const auto varId : varIds) {
-        const auto info = bindingOffsets[varId];
-        if (info.bindingOffset) {
-            validBindings.push_back(info);
-        }
-    }
-
-    for (size_t i = 0; i < validBindings.size(); ++i) {
-        code.data()[validBindings[i].bindingOffset] = static_cast<uint8_t>(i);
-    }
 
     std::vector<uint8_t> spirv(code.size());
     std::copy_n(reinterpret_cast<const uint8_t *>(code.data()), code.size(), spirv.data());
-    cap_spirv_version(spirv);
+    // DXVK numbers bindings by register class; flatten them like the DLL's own SPIR-V sets.
+    if (!rewrite_spirv_bindings_dense(spirv)) return {};
     return spirv;
 }
+#endif  // !LSFG_NO_DXBC
 
 bool write_file(const std::string &path, const std::vector<uint8_t> &data) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
@@ -319,7 +294,43 @@ bool write_file(const std::string &path, const std::vector<uint8_t> &data) {
 
 namespace lsfg_android {
 
-int extract_dll_to_spirv(const std::string &dllPath, const std::string &cacheDir) {
+std::vector<uint8_t> load_lsfg4_pack(const std::string &cacheDir) {
+    std::ifstream f(cacheDir + "/lsfg4.pack", std::ios::binary | std::ios::ate);
+    if (!f) return {};
+    std::vector<uint8_t> data(static_cast<size_t>(f.tellg()));
+    f.seekg(0);
+    f.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(data.size()));
+    if (!f || data.size() < 8 || std::memcmp(data.data(), "L4PK", 4) != 0) return {};
+    return data;
+}
+
+// Layout: "L4PK", count, count * {id, length}, blobs. Read by lsfg4-vk/src/kernel.hpp.
+static void write_lsfg4_pack(const std::unordered_map<uint32_t, std::vector<uint8_t>> &blobs,
+                             const std::string &cacheDir) {
+    constexpr uint32_t first = 401, last = 432;
+    std::vector<uint8_t> out{'L', '4', 'P', 'K'};
+    const auto put = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    put(last - first + 1);
+    for (uint32_t id = first; id <= last; ++id) {
+        const auto it = blobs.find(id);
+        if (it == blobs.end()) {
+            LOGE("LSFG 4: resource %u missing, engine unavailable", id);
+            return;
+        }
+        put(id);
+        put(static_cast<uint32_t>(it->second.size()));
+    }
+    for (uint32_t id = first; id <= last; ++id) {
+        const auto &b = blobs.at(id);
+        out.insert(out.end(), b.begin(), b.end());
+    }
+    if (write_file(cacheDir + "/lsfg4.pack", out)) LOGI("LSFG 4: shader pack cached (%zu bytes)", out.size());
+}
+
+int extract_dll_to_spirv(const std::string &dllPath, const std::string &cacheDir,
+                         const std::string &dllSha256) {
     peparse::parsed_pe *dll = peparse::ParsePEFromFile(dllPath.c_str());
     if (!dll) {
         LOGE("ParsePEFromFile failed for %s", dllPath.c_str());
@@ -340,13 +351,46 @@ int extract_dll_to_spirv(const std::string &dllPath, const std::string &cacheDir
     }
 
     int translated = 0;
+#ifdef LSFG_NO_DXBC
+    // Lossless Scaling 3.3 dropped the precompiled SPIR-V sets and ships DXBC only. Say so instead
+    // of reporting success with an empty cache. Nothing has been written yet, so shaders cached
+    // from an earlier DLL stay intact.
+    for (uint32_t id : kResourceIds) {
+        const auto usable = [&](uint32_t spvId) {
+            const auto it = blobsByResId.find(spvId);
+            return it != blobsByResId.end() && it->second.size() >= kSpirvMagic.size() &&
+                   std::equal(kSpirvMagic.begin(), kSpirvMagic.end(), it->second.begin());
+        };
+        if (id + kFp32SpirvIdOffset <= 400 && !usable(id + kFp32SpirvIdOffset) &&
+                !usable(id + kFp16IdOffset)) {
+            LOGE("No SPIR-V variant for shader %u and no DXBC translator in this build", id);
+            return kErrNoSpirv;
+        }
+    }
+    // Built without DXVK's DXBC compiler (the upstream thirdparty/dxbc repo no longer exists).
+    // The DLL also ships precompiled SPIR-V (FP32 353..400, FP16 304..351), which the render
+    // loop prefers anyway, so the DXBC->SPIR-V step is skipped.
+    LOGI("DXBC translator not built in (LSFG_NO_DXBC): using the DLL's precompiled SPIR-V only");
+#else
+    // Translate only what the DLL does not ship precompiled. DLLs up to 3.2 carry a full FP32
+    // SPIR-V set, which the render loop prefers; 3.3 and newer are DXBC only.
+    const auto hasFp32 = [&](uint32_t id) {
+        const auto it = blobsByResId.find(id + kFp32SpirvIdOffset);
+        return it != blobsByResId.end() && it->second.size() >= kSpirvMagic.size() &&
+               std::equal(kSpirvMagic.begin(), kSpirvMagic.end(), it->second.begin());
+    };
     for (uint32_t resId : kResourceIds) {
+        if (hasFp32(resId)) continue;
         const auto &dxbc = blobsByResId.at(resId);
         std::vector<uint8_t> spirv;
         try {
             spirv = translate_dxbc_to_spirv(dxbc);
         } catch (const std::exception &e) {
             LOGE("DXBC→SPIR-V failed for resource %u: %s", resId, e.what());
+            return kErrTranslationFailed;
+        } catch (...) {
+            // DXVK throws dxvk::DxvkError, which is not a std::exception.
+            LOGE("DXBC→SPIR-V failed for resource %u", resId);
             return kErrTranslationFailed;
         }
         if (spirv.empty()) {
@@ -363,7 +407,14 @@ int extract_dll_to_spirv(const std::string &dllPath, const std::string &cacheDir
         ++translated;
     }
 
+#endif
+
     LOGI("Translated %d DXBC shaders into %s", translated, cacheDir.c_str());
+
+    // The LSFG 4 graph is tied to this exact DLL build (Lossless Scaling 3.3, 2026-12-19).
+    if (dllSha256 == "91bf76c28891de37b93ebf34c21b4f195da518a0a6f69e9f5dd642e04bb0d540") {
+        write_lsfg4_pack(blobsByResId, cacheDir);
+    }
 
     // FP16 SPIR-V variants: precompiled in the DLL at DXBC_id + 49. Cache them
     // verbatim into <cacheDir>/fp16/. This is best-effort — a Lossless.dll

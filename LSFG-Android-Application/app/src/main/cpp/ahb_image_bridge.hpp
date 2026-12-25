@@ -48,8 +48,13 @@ struct AhbImage {
 //
 // Returns kOk on success; on failure returns kErrAhb* and `out` is left in
 // a destroy()-safe state.
+//
+// CpuReadable: the CPU may lock the buffer; costs the driver its compressed GPU layout.
+// GpuOnly:     no CPU access (AHardwareBuffer_lock fails).
+// Display:     GpuOnly and usable directly as a display layer; copy target only, no shader writes.
+enum class AhbUse { CpuReadable, GpuOnly, Display };
 int createAhbImage(VulkanSession &vk, uint32_t w, uint32_t h,
-                   VkFormat fmt, AhbImage &out);
+                   VkFormat fmt, AhbImage &out, AhbUse use = AhbUse::CpuReadable);
 
 // Imports an EXTERNAL AHardwareBuffer (e.g. one acquired from ImageReader).
 // Does NOT take ownership of the AHB. The caller must keep it alive (via

@@ -20,7 +20,7 @@
 
 namespace {
 
-constexpr const char *kVersion = "lsfg-android 0.1.2";
+constexpr const char *kVersion = "lsfg-android 0.1.2-opt1";
 
 std::string jstring_to_std(JNIEnv *env, jstring s) {
     if (s == nullptr) {
@@ -52,13 +52,13 @@ Java_com_lsfg_android_session_NativeBridge_initCrashReporter(
 extern "C" JNIEXPORT jint JNICALL
 Java_com_lsfg_android_session_NativeBridge_extractShaders(
         JNIEnv *env, jobject /*thiz*/,
-        jstring dllPath, jstring /*dllSha256*/, jstring cacheDir) {
+        jstring dllPath, jstring dllSha256, jstring cacheDir) {
     const std::string path = jstring_to_std(env, dllPath);
     const std::string cache = jstring_to_std(env, cacheDir);
     if (path.empty() || cache.empty()) {
         return lsfg_android::kErrDllUnreadable;
     }
-    return lsfg_android::extract_dll_to_spirv(path, cache);
+    return lsfg_android::extract_dll_to_spirv(path, cache, jstring_to_std(env, dllSha256));
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -95,6 +95,9 @@ Java_com_lsfg_android_session_NativeBridge_initContext(
     // pipeline will be useless anyway). Failing fast here gives a cleaner error
     // path back to Kotlin so the service can stay in mirror mode.
     auto probeShader = lsfg_android::load_cached_spirv(cache, 255);
+    if (probeShader.empty()) {
+        probeShader = lsfg_android::load_cached_spirv(cache, 255 + 98, lsfg_android::ShaderCache::Fp32Spirv);
+    }
     if (probeShader.empty()) {
         return lsfg_android::kErrMissingResource;
     }
@@ -291,6 +294,103 @@ Java_com_lsfg_android_session_NativeBridge_reportShizukuTiming(
         static_cast<int64_t>(timestampNs),
         static_cast<int64_t>(frameTimeNs),
         static_cast<int64_t>(pacingJitterNs));
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_lsfg_android_session_NativeBridge_getLastPostNs(JNIEnv * /*env*/, jobject /*thiz*/) {
+    return static_cast<jlong>(lsfg_android::getLastPostNs());
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_lsfg_android_session_NativeBridge_getLastPostCaptureNs(JNIEnv * /*env*/, jobject /*thiz*/) {
+    return static_cast<jlong>(lsfg_android::getLastPostCaptureNs());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_lsfg_android_session_NativeBridge_setDisplayTimingEnabled(
+        JNIEnv * /*env*/, jobject /*thiz*/, jboolean enabled) {
+    lsfg_android::setDisplayTimingEnabled(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_lsfg_android_session_NativeBridge_setDirectOutput(
+        JNIEnv * /*env*/, jobject /*thiz*/, jboolean enabled) {
+    lsfg_android::setDirectOutput(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_lsfg_android_session_NativeBridge_isDisplayTimingSupported(
+        JNIEnv * /*env*/, jobject /*thiz*/) {
+    return lsfg_android::isDisplayTimingSupported() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_lsfg_android_session_NativeBridge_getDisplayTimingCount(
+        JNIEnv * /*env*/, jobject /*thiz*/) {
+    return static_cast<jlong>(lsfg_android::getDisplayTimingCount());
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_lsfg_android_session_NativeBridge_getDisplayTimingSubmitted(
+        JNIEnv * /*env*/, jobject /*thiz*/) {
+    return static_cast<jlong>(lsfg_android::getDisplayTimingSubmitted());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_lsfg_android_session_NativeBridge_getDisplayTimingDiag(
+        JNIEnv *env, jobject /*thiz*/, jlongArray outArray) {
+    if (outArray == nullptr) return 0;
+    const jsize cap = env->GetArrayLength(outArray);
+    if (cap < 22) return 0;
+    jlong *buf = env->GetLongArrayElements(outArray, nullptr);
+    if (buf == nullptr) return 0;
+    const uint32_t written = lsfg_android::getDisplayTimingDiag(
+        reinterpret_cast<int64_t *>(buf), static_cast<uint32_t>(cap));
+    env->ReleaseLongArrayElements(outArray, buf, 0);
+    return static_cast<jint>(written);
+}
+
+// Copies display-timing samples [from, ...) into `outArray` (3 longs per sample); returns the count.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_lsfg_android_session_NativeBridge_readDisplayTiming(
+        JNIEnv *env, jobject /*thiz*/, jlong from, jlongArray outArray) {
+    if (outArray == nullptr) return 0;
+    const jsize cap = env->GetArrayLength(outArray);
+    if (cap < 3) return 0;
+    jlong *buf = env->GetLongArrayElements(outArray, nullptr);
+    if (buf == nullptr) return 0;
+    const uint32_t written = lsfg_android::readDisplayTiming(
+        static_cast<uint64_t>(from < 0 ? 0 : from),
+        reinterpret_cast<int64_t *>(buf), static_cast<uint32_t>(cap / 3));
+    env->ReleaseLongArrayElements(outArray, buf, 0);
+    return static_cast<jint>(written);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_lsfg_android_session_NativeBridge_getPipelineStats(
+        JNIEnv *env, jobject /*thiz*/, jlongArray outArray) {
+    if (outArray == nullptr) return 0;
+    const jsize cap = env->GetArrayLength(outArray);
+    if (cap < 14) return 0;
+    jlong *buf = env->GetLongArrayElements(outArray, nullptr);
+    if (buf == nullptr) return 0;
+    static_assert(sizeof(jlong) == sizeof(int64_t), "jlong must be int64_t");
+    const uint32_t written = lsfg_android::getPipelineStats(
+        reinterpret_cast<int64_t *>(buf), static_cast<uint32_t>(cap));
+    env->ReleaseLongArrayElements(outArray, buf, 0);
+    return static_cast<jint>(written);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_lsfg_android_session_NativeBridge_setOptimizationFlags(
+        JNIEnv * /*env*/, jobject /*thiz*/, jint flags) {
+    lsfg_android::setOptimizationFlags(static_cast<uint32_t>(flags));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_lsfg_android_session_NativeBridge_reportVsync(
+        JNIEnv * /*env*/, jobject /*thiz*/, jlong frameTimeNs) {
+    lsfg_android::reportVsync(static_cast<int64_t>(frameTimeNs));
 }
 
 extern "C" JNIEXPORT void JNICALL

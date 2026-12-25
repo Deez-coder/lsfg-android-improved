@@ -1,0 +1,215 @@
+
+60fps->120Hz x2 light load
+  legacy (original)      lat=  23.7ms p99lat=  25.8 jitter= 2.92ms p99dev= 7.21 repeat= 15.4% back= 0.0% lost= 15.5% out= 120.0fps gapStd= 2.25 even= 81.8% srcDrop=0
+  pipelined (auto snap)  lat=  25.0ms p99lat=  25.8 jitter= 0.34ms p99dev= 0.94 repeat=  0.0% back= 0.0% lost=  0.0% out= 120.0fps gapStd= 0.22 even=100.0% srcDrop=0
+  pipelined (always snap) lat=  25.0ms p99lat=  25.8 jitter= 0.34ms p99dev= 0.94 repeat=  0.0% back= 0.0% lost=  0.0% out= 120.0fps gapStd= 0.08 even=100.0% srcDrop=0
+
+60fps->120Hz x2 med load
+  legacy (original)      lat=  26.1ms p99lat=  34.0 jitter= 2.96ms p99dev= 7.96 repeat= 12.9% back= 0.0% lost= 12.9% out= 120.0fps gapStd= 4.64 even= 85.6% srcDrop=0
+  pipelined (auto snap)  lat=  33.4ms p99lat=  34.3 jitter= 0.82ms p99dev= 1.14 repeat=  0.3% back= 0.0% lost=  0.3% out= 120.0fps gapStd= 0.87 even= 99.7% srcDrop=0
+  pipelined (always snap) lat=  37.8ms p99lat=  50.8 jitter= 6.29ms p99dev=13.25 repeat=  0.5% back= 0.0% lost=  0.2% out= 119.7fps gapStd= 0.69 even= 99.5% srcDrop=6
+
+60fps->120Hz x2 heavy (13ms)
+  legacy (original)      lat=  30.7ms p99lat=  42.6 jitter= 5.52ms p99dev=11.90 repeat= 44.3% back= 0.0% lost= 44.3% out= 120.0fps gapStd= 7.08 even= 65.0% srcDrop=0
+  pipelined (auto snap)  lat=  34.8ms p99lat=  50.0 jitter= 3.53ms p99dev=14.84 repeat=  4.4% back= 0.0% lost=  4.4% out= 120.0fps gapStd= 1.44 even= 95.7% srcDrop=0
+  pipelined (always snap) lat=  44.3ms p99lat=  59.1 jitter= 7.48ms p99dev=15.21 repeat=  7.2% back= 0.0% lost=  3.6% out= 115.6fps gapStd= 2.31 even= 92.6% srcDrop=88
+
+60fps->120Hz x3 med load
+  legacy (original)      lat=  26.8ms p99lat=  34.0 jitter= 3.14ms p99dev= 7.16 repeat= 13.0% back= 0.0% lost= 42.0% out= 179.9fps gapStd= 4.23 even= 85.5% srcDrop=0
+  pipelined (auto snap)  lat=  31.9ms p99lat=  34.2 jitter= 1.66ms p99dev= 6.26 repeat=  0.5% back= 0.0% lost=  0.5% out= 120.0fps gapStd= 0.91 even= 99.5% srcDrop=0
+  pipelined (always snap) lat=  38.7ms p99lat=  50.7 jitter= 7.53ms p99dev=12.42 repeat=  0.5% back= 0.0% lost=  0.2% out= 119.7fps gapStd= 0.68 even= 99.5% srcDrop=6
+
+45fps->120Hz x2
+  legacy (original)      lat=  29.3ms p99lat=  39.0 jitter= 4.08ms p99dev= 9.71 repeat= 29.0% back= 0.0% lost=  5.3% out=  90.0fps gapStd= 4.12 even= 61.1% srcDrop=0
+  pipelined (auto snap)  lat=  33.9ms p99lat=  39.7 jitter= 3.47ms p99dev= 6.72 repeat= 25.2% back= 0.0% lost=  0.2% out=  90.0fps gapStd= 0.79 even= 66.5% srcDrop=0
+  pipelined (always snap) lat=  33.9ms p99lat=  39.7 jitter= 3.47ms p99dev= 6.72 repeat= 25.2% back= 0.0% lost=  0.2% out=  90.0fps gapStd= 0.79 even= 66.5% srcDrop=0
+
+30fps->120Hz x4
+  legacy (original)      lat=  42.5ms p99lat=  50.6 jitter= 3.51ms p99dev= 9.09 repeat= 15.2% back= 0.0% lost= 15.2% out= 120.0fps gapStd= 4.34 even= 84.7% srcDrop=0
+  pipelined (auto snap)  lat=  50.2ms p99lat=  58.5 jitter= 1.31ms p99dev= 8.28 repeat=  0.4% back= 0.0% lost=  0.4% out= 120.0fps gapStd= 0.78 even= 99.6% srcDrop=0
+  pipelined (always snap) lat=  72.6ms p99lat=  92.3 jitter=12.73ms p99dev=25.27 repeat=  0.5% back= 0.0% lost=  0.2% out= 119.6fps gapStd= 0.65 even= 99.5% srcDrop=7
+
+30fps->60Hz x2
+  legacy (original)      lat=  34.4ms p99lat=  50.4 jitter= 3.98ms p99dev=16.02 repeat=  6.0% back= 0.0% lost=  6.0% out=  60.0fps gapStd= 4.13 even= 93.7% srcDrop=0
+  pipelined (auto snap)  lat=  50.0ms p99lat=  50.8 jitter= 0.35ms p99dev= 0.95 repeat=  0.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 0.08 even=100.0% srcDrop=0
+  pipelined (always snap) lat=  50.0ms p99lat=  50.8 jitter= 0.35ms p99dev= 0.95 repeat=  0.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 0.08 even=100.0% srcDrop=0
+
+60fps->60Hz x2 (cap)
+  legacy (original)      lat=  25.9ms p99lat=  33.8 jitter= 2.95ms p99dev= 8.58 repeat=  0.2% back= 0.0% lost= 50.1% out= 120.0fps gapStd= 4.12 even= 99.8% srcDrop=0
+  pipelined (auto snap)  lat=  28.9ms p99lat=  34.2 jitter= 7.30ms p99dev=13.31 repeat=  7.8% back= 0.0% lost=  7.8% out=  60.0fps gapStd= 1.39 even= 91.5% srcDrop=0
+  pipelined (always snap) lat=  33.3ms p99lat=  34.2 jitter= 0.40ms p99dev= 1.00 repeat=  0.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 0.08 even=100.0% srcDrop=0
+
+60fps->90Hz x2
+  legacy (original)      lat=  25.4ms p99lat=  33.7 jitter= 2.98ms p99dev= 8.37 repeat=  4.3% back= 0.0% lost= 28.2% out= 120.0fps gapStd= 4.11 even= 95.6% srcDrop=0
+  pipelined (auto snap)  lat=  26.3ms p99lat=  34.1 jitter= 5.22ms p99dev=10.27 repeat= 33.4% back= 0.0% lost=  0.1% out=  60.0fps gapStd= 1.34 even= 50.2% srcDrop=0
+  pipelined (always snap) lat=  26.3ms p99lat=  34.1 jitter= 5.22ms p99dev=10.27 repeat= 33.4% back= 0.0% lost=  0.1% out=  60.0fps gapStd= 1.34 even= 50.2% srcDrop=0
+
+40fps->120Hz x3 arrival jitter
+  legacy (original)      lat=  35.0ms p99lat=  42.4 jitter= 3.69ms p99dev= 9.62 repeat= 17.1% back= 0.0% lost= 17.1% out= 120.0fps gapStd= 4.47 even= 80.6% srcDrop=0
+  pipelined (auto snap)  lat=  41.8ms p99lat=  49.9 jitter= 1.23ms p99dev= 8.11 repeat=  0.5% back= 0.0% lost=  0.5% out= 120.0fps gapStd= 0.90 even= 99.5% srcDrop=0
+  pipelined (always snap) lat=  58.6ms p99lat=  75.6 jitter=10.63ms p99dev=17.81 repeat=  0.5% back= 0.0% lost=  0.2% out= 119.7fps gapStd= 0.64 even= 99.6% srcDrop=6
+
+30fps->120Hz x3 heavy GPU-contended
+  legacy (original)      lat=  46.9ms p99lat=  74.9 jitter= 8.20ms p99dev=28.07 repeat= 40.7% back= 0.0% lost= 21.0% out=  90.0fps gapStd= 9.13 even= 61.6% srcDrop=0
+  pipelined (auto snap)  lat=  64.3ms p99lat=  97.5 jitter= 9.71ms p99dev=33.51 repeat= 26.6% back= 0.0% lost=  1.9% out=  89.8fps gapStd= 2.94 even= 66.3% srcDrop=4
+  pipelined (always snap) lat=  64.3ms p99lat=  97.5 jitter= 9.71ms p99dev=33.51 repeat= 26.6% back= 0.0% lost=  1.9% out=  89.8fps gapStd= 2.94 even= 66.3% srcDrop=4
+
+30fps->120Hz x2 heavy GPU-contended
+  legacy (original)      lat=  41.1ms p99lat=  58.8 jitter= 6.84ms p99dev=17.66 repeat= 51.0% back= 0.0% lost=  2.1% out=  60.0fps gapStd= 7.51 even= 38.4% srcDrop=0
+  pipelined (auto snap)  lat=  50.9ms p99lat=  65.7 jitter= 6.03ms p99dev=14.06 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.99 even= 89.3% srcDrop=0
+  pipelined (always snap) lat=  50.9ms p99lat=  59.5 jitter= 6.03ms p99dev=12.20 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 3.03 even= 89.2% srcDrop=0
+
+===== phone-like capture (S24 Ultra logs), tick lock off vs on =====
+
+phone 30->60 on 120Hz fps=30.00 work=5.0
+  p70 old                lat=  30.0ms p99lat=  41.7 jitter= 4.91ms p99dev=11.74 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 3.38 even= 84.1% srcDrop=0
+  p70 LOCK               lat=  31.8ms p99lat=  41.7 jitter= 5.78ms p99dev=10.50 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.96 even= 87.8% srcDrop=0
+  p85 old                lat=  30.0ms p99lat=  41.7 jitter= 4.91ms p99dev=11.73 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 3.38 even= 84.1% srcDrop=0
+  p85 LOCK               lat=  36.5ms p99lat=  41.7 jitter= 4.97ms p99dev=11.60 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.27 even= 97.7% srcDrop=0
+
+phone 30->60 on 120Hz fps=29.95 work=5.0
+  p70 old                lat=  30.0ms p99lat=  41.7 jitter= 4.94ms p99dev=11.71 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 3.43 even= 83.9% srcDrop=0
+  p70 LOCK               lat=  31.3ms p99lat=  41.7 jitter= 5.72ms p99dev=10.96 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 3.24 even= 85.8% srcDrop=0
+  p85 old                lat=  30.0ms p99lat=  41.7 jitter= 4.97ms p99dev=11.66 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 3.41 even= 84.0% srcDrop=0
+  p85 LOCK               lat=  35.3ms p99lat=  41.7 jitter= 5.59ms p99dev=10.35 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 1.89 even= 95.1% srcDrop=0
+
+phone 30->60 on 120Hz fps=30.00 work=7.0
+  p70 old                lat=  33.7ms p99lat=  50.0 jitter= 6.09ms p99dev=16.25 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 8.28 even= 47.5% srcDrop=0
+  p70 LOCK               lat=  37.5ms p99lat=  50.0 jitter= 4.42ms p99dev=12.47 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.69 even= 96.0% srcDrop=0
+  p85 old                lat=  33.8ms p99lat=  50.0 jitter= 6.07ms p99dev=16.15 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 8.17 even= 46.2% srcDrop=0
+  p85 LOCK               lat=  37.6ms p99lat=  50.0 jitter= 4.48ms p99dev=12.40 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.70 even= 95.9% srcDrop=0
+
+phone 30->60 on 120Hz fps=29.95 work=7.0
+  p70 old                lat=  33.8ms p99lat=  50.0 jitter= 6.12ms p99dev=16.19 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 8.30 even= 47.3% srcDrop=0
+  p70 LOCK               lat=  37.5ms p99lat=  50.0 jitter= 4.52ms p99dev=12.52 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.11 even= 93.8% srcDrop=0
+  p85 old                lat=  34.2ms p99lat=  50.0 jitter= 6.08ms p99dev=15.80 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 7.91 even= 42.9% srcDrop=0
+  p85 LOCK               lat=  37.6ms p99lat=  50.0 jitter= 4.57ms p99dev=12.47 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.09 even= 93.9% srcDrop=0
+
+phone 30->60 on 120Hz fps=30.00 work=8.5
+  p70 old                lat=  34.6ms p99lat=  50.0 jitter= 6.02ms p99dev=15.25 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 7.43 even= 37.9% srcDrop=0
+  p70 LOCK               lat=  37.6ms p99lat=  50.0 jitter= 4.47ms p99dev=12.43 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.91 even= 94.8% srcDrop=0
+  p85 old                lat=  36.1ms p99lat=  50.0 jitter= 5.49ms p99dev=13.83 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 5.40 even= 61.0% srcDrop=0
+  p85 LOCK               lat=  37.7ms p99lat=  50.0 jitter= 4.59ms p99dev=12.28 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.93 even= 94.8% srcDrop=0
+
+phone 30->60 on 120Hz fps=29.95 work=8.5
+  p70 old                lat=  35.0ms p99lat=  50.0 jitter= 5.98ms p99dev=14.94 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 7.09 even= 34.1% srcDrop=0
+  p70 LOCK               lat=  37.5ms p99lat=  50.0 jitter= 4.56ms p99dev=12.50 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.29 even= 92.8% srcDrop=0
+  p85 old                lat=  36.5ms p99lat=  50.0 jitter= 5.36ms p99dev=13.53 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 4.92 even= 67.6% srcDrop=0
+  p85 LOCK               lat=  37.7ms p99lat=  50.0 jitter= 4.67ms p99dev=12.35 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.27 even= 92.9% srcDrop=0
+
+phone 30->60 on 120Hz fps=30.00 work=10.0
+  p70 old                lat=  37.7ms p99lat=  50.0 jitter= 4.50ms p99dev=12.26 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.22 even= 93.1% srcDrop=0
+  p70 LOCK               lat=  37.6ms p99lat=  50.0 jitter= 4.53ms p99dev=12.36 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.21 even= 93.1% srcDrop=0
+  p85 old                lat=  37.7ms p99lat=  50.0 jitter= 4.49ms p99dev=12.25 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.19 even= 93.2% srcDrop=0
+  p85 LOCK               lat=  38.2ms p99lat=  50.0 jitter= 4.91ms p99dev=11.91 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.18 even= 93.3% srcDrop=0
+
+phone 30->60 on 120Hz fps=29.95 work=10.0
+  p70 old                lat=  37.8ms p99lat=  50.0 jitter= 4.54ms p99dev=12.24 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.31 even= 92.6% srcDrop=0
+  p70 LOCK               lat=  37.6ms p99lat=  50.0 jitter= 4.62ms p99dev=12.42 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.54 even= 91.1% srcDrop=0
+  p85 old                lat=  37.8ms p99lat=  50.0 jitter= 4.53ms p99dev=12.23 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.28 even= 92.8% srcDrop=0
+  p85 LOCK               lat=  38.1ms p99lat=  50.0 jitter= 4.92ms p99dev=12.06 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.41 even= 92.0% srcDrop=0
+
+phone 30->60 on 120Hz fps=30.00 work=11.5
+  p70 old                lat=  37.9ms p99lat=  50.0 jitter= 4.60ms p99dev=12.12 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.26 even= 92.9% srcDrop=0
+  p70 LOCK               lat=  37.7ms p99lat=  50.0 jitter= 4.55ms p99dev=12.34 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.29 even= 92.7% srcDrop=0
+  p85 old                lat=  38.5ms p99lat=  50.0 jitter= 4.94ms p99dev=11.70 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.61 even= 93.3% srcDrop=0
+  p85 LOCK               lat=  39.4ms p99lat=  50.0 jitter= 5.56ms p99dev=10.88 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.02 even= 94.3% srcDrop=0
+
+phone 30->60 on 120Hz fps=29.95 work=11.5
+  p70 old                lat=  37.9ms p99lat=  50.0 jitter= 4.63ms p99dev=12.09 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.31 even= 92.6% srcDrop=0
+  p70 LOCK               lat=  37.6ms p99lat=  50.0 jitter= 4.65ms p99dev=12.40 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.62 even= 90.6% srcDrop=0
+  p85 old                lat=  39.3ms p99lat=  50.0 jitter= 5.38ms p99dev=10.78 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 1.44 even= 92.9% srcDrop=0
+  p85 LOCK               lat=  38.9ms p99lat=  50.0 jitter= 5.40ms p99dev=11.32 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.29 even= 92.9% srcDrop=0
+
+phone 30->60 on 120Hz fps=30.00 work=13.0
+  p70 old                lat=  38.6ms p99lat=  50.0 jitter= 5.10ms p99dev=11.43 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 3.82 even= 79.6% srcDrop=0
+  p70 LOCK               lat=  43.5ms p99lat=  50.0 jitter= 5.63ms p99dev=10.25 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.08 even= 93.9% srcDrop=0
+  p85 old                lat=  44.4ms p99lat=  50.0 jitter= 5.19ms p99dev=11.71 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.69 even= 92.4% srcDrop=0
+  p85 LOCK               lat=  45.5ms p99lat=  50.0 jitter= 4.47ms p99dev=12.17 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 0.77 even= 99.2% srcDrop=0
+
+phone 30->60 on 120Hz fps=29.95 work=13.0
+  p70 old                lat=  38.6ms p99lat=  50.0 jitter= 5.13ms p99dev=11.39 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 3.86 even= 79.5% srcDrop=0
+  p70 LOCK               lat=  41.9ms p99lat=  50.0 jitter= 5.98ms p99dev= 8.76 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.85 even= 88.7% srcDrop=0
+  p85 old                lat=  44.4ms p99lat=  50.0 jitter= 5.17ms p99dev=11.80 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 1.71 even= 93.2% srcDrop=0
+  p85 LOCK               lat=  44.4ms p99lat=  50.0 jitter= 5.24ms p99dev=11.30 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 1.66 even= 96.0% srcDrop=0
+
+phone 30->60 on 120Hz fps=30.00 work=14.5
+  p70 old                lat=  45.8ms p99lat=  54.2 jitter= 4.41ms p99dev=12.33 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.76 even= 96.7% srcDrop=0
+  p70 LOCK               lat=  45.8ms p99lat=  50.0 jitter= 4.39ms p99dev=12.47 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.43 even= 97.1% srcDrop=0
+  p85 old                lat=  45.9ms p99lat=  54.2 jitter= 4.38ms p99dev=12.37 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.50 even= 97.1% srcDrop=0
+  p85 LOCK               lat=  45.8ms p99lat=  50.0 jitter= 4.40ms p99dev=12.48 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 1.45 even= 97.0% srcDrop=0
+
+phone 30->60 on 120Hz fps=29.95 work=14.5
+  p70 old                lat=  45.8ms p99lat=  54.2 jitter= 4.47ms p99dev=12.37 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 1.81 even= 95.9% srcDrop=0
+  p70 LOCK               lat=  45.7ms p99lat=  50.0 jitter= 4.56ms p99dev=12.35 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 2.05 even= 94.1% srcDrop=0
+  p85 old                lat=  45.9ms p99lat=  54.2 jitter= 4.43ms p99dev=12.41 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 1.52 even= 96.5% srcDrop=0
+  p85 LOCK               lat=  45.7ms p99lat=  50.0 jitter= 4.52ms p99dev=12.43 repeat= 50.1% back= 0.0% lost=  0.0% out=  59.9fps gapStd= 1.91 even= 94.9% srcDrop=0
+
+===== output path model, 30->60 on 120 Hz, Low latency =====
+work   offset                  TextureView           direct, app tick      direct, learned latch
+5.0    1.0          42.5 ms  even  99.0%     34.3 ms  even  97.6%     34.1 ms  even  99.0%
+5.0    3.0          44.5 ms  even  99.0%     36.3 ms  even  97.6%     28.1 ms  even  93.5%
+5.0    5.0          38.2 ms  even  99.0%     38.3 ms  even  97.6%     30.0 ms  even  95.0%
+5.0    7.0          40.2 ms  even  99.0%     31.9 ms  even  97.6%     32.0 ms  even  95.0%
+8.0    1.0          42.7 ms  even  94.9%     34.4 ms  even  94.6%     34.4 ms  even  94.9%
+8.0    3.0          44.7 ms  even  94.9%     36.4 ms  even  94.6%     36.3 ms  even  97.5%
+8.0    5.0          38.4 ms  even  94.9%     38.4 ms  even  94.6%     30.2 ms  even  91.4%
+8.0    7.0          40.4 ms  even  94.9%     32.1 ms  even  94.6%     32.1 ms  even  93.2%
+10.0   1.0          42.8 ms  even  92.9%     34.5 ms  even  92.8%     34.5 ms  even  92.9%
+10.0   3.0          44.8 ms  even  92.9%     36.5 ms  even  92.8%     36.4 ms  even  94.5%
+10.0   5.0          38.5 ms  even  92.9%     38.5 ms  even  92.8%     38.3 ms  even  97.5%
+10.0   7.0          40.5 ms  even  92.9%     32.1 ms  even  92.8%     32.3 ms  even  89.4%
+12.0   1.0          43.0 ms  even  88.9%     42.3 ms  even  98.3%     34.6 ms  even  90.4%
+12.0   3.0          45.0 ms  even  88.9%     44.3 ms  even  98.3%     36.5 ms  even  92.8%
+12.0   5.0          38.7 ms  even  88.9%     46.3 ms  even  98.3%     38.4 ms  even  93.7%
+12.0   7.0          40.7 ms  even  88.9%     39.9 ms  even  98.3%     40.3 ms  even  97.3%
+
+===== regression: original scenarios, lock off vs on =====
+
+60fps->120Hz x2 light load
+  old                    lat=  25.0ms p99lat=  25.8 jitter= 0.34ms p99dev= 0.94 repeat=  0.0% back= 0.0% lost=  0.0% out= 120.0fps gapStd= 0.22 even=100.0% srcDrop=0
+  LOCK                   lat=  25.0ms p99lat=  25.8 jitter= 0.34ms p99dev= 0.94 repeat=  0.0% back= 0.0% lost=  0.0% out= 120.0fps gapStd= 0.22 even=100.0% srcDrop=0
+
+60fps->120Hz x2 med load
+  old                    lat=  33.3ms p99lat=  34.3 jitter= 1.05ms p99dev= 8.02 repeat=  0.6% back= 0.0% lost=  0.6% out= 120.0fps gapStd= 0.91 even= 99.4% srcDrop=0
+  LOCK                   lat=  33.3ms p99lat=  34.3 jitter= 1.05ms p99dev= 8.02 repeat=  0.6% back= 0.0% lost=  0.6% out= 120.0fps gapStd= 0.91 even= 99.4% srcDrop=0
+
+60fps->120Hz x2 heavy (13ms)
+  old                    lat=  34.8ms p99lat=  49.5 jitter= 3.44ms p99dev=14.40 repeat=  4.4% back= 0.0% lost=  4.4% out= 119.9fps gapStd= 1.43 even= 95.6% srcDrop=1
+  LOCK                   lat=  34.8ms p99lat=  49.5 jitter= 3.44ms p99dev=14.40 repeat=  4.4% back= 0.0% lost=  4.4% out= 119.9fps gapStd= 1.43 even= 95.6% srcDrop=1
+
+60fps->120Hz x3 med load
+  old                    lat=  31.9ms p99lat=  34.3 jitter= 1.74ms p99dev= 6.95 repeat=  0.6% back= 0.0% lost=  0.6% out= 120.0fps gapStd= 0.91 even= 99.4% srcDrop=0
+  LOCK                   lat=  31.9ms p99lat=  34.3 jitter= 1.74ms p99dev= 6.95 repeat=  0.6% back= 0.0% lost=  0.6% out= 120.0fps gapStd= 0.91 even= 99.4% srcDrop=0
+
+45fps->120Hz x2
+  old                    lat=  33.8ms p99lat=  39.9 jitter= 3.46ms p99dev= 6.97 repeat= 25.2% back= 0.0% lost=  0.2% out=  90.0fps gapStd= 0.85 even= 66.5% srcDrop=0
+  LOCK                   lat=  33.8ms p99lat=  39.9 jitter= 3.46ms p99dev= 6.97 repeat= 25.2% back= 0.0% lost=  0.2% out=  90.0fps gapStd= 0.85 even= 66.5% srcDrop=0
+
+30fps->120Hz x4
+  old                    lat=  50.1ms p99lat=  58.3 jitter= 1.20ms p99dev= 8.15 repeat=  0.3% back= 0.0% lost=  0.3% out= 120.0fps gapStd= 0.78 even= 99.7% srcDrop=0
+  LOCK                   lat=  50.1ms p99lat=  58.3 jitter= 1.20ms p99dev= 8.15 repeat=  0.3% back= 0.0% lost=  0.3% out= 120.0fps gapStd= 0.78 even= 99.7% srcDrop=0
+
+30fps->60Hz x2
+  old                    lat=  50.0ms p99lat=  50.8 jitter= 0.34ms p99dev= 0.94 repeat=  0.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 0.08 even=100.0% srcDrop=0
+  LOCK                   lat=  50.0ms p99lat=  50.8 jitter= 0.34ms p99dev= 0.94 repeat=  0.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 0.08 even=100.0% srcDrop=0
+
+60fps->60Hz x2 (cap)
+  old                    lat=  27.3ms p99lat=  34.1 jitter= 7.90ms p99dev=12.30 repeat=  9.0% back= 0.0% lost=  9.1% out=  60.0fps gapStd= 1.41 even= 90.1% srcDrop=0
+  LOCK                   lat=  27.3ms p99lat=  34.1 jitter= 7.90ms p99dev=12.30 repeat=  9.0% back= 0.0% lost=  9.1% out=  60.0fps gapStd= 1.41 even= 90.1% srcDrop=0
+
+60fps->90Hz x2
+  old                    lat=  25.8ms p99lat=  34.0 jitter= 5.31ms p99dev= 9.97 repeat= 33.4% back= 0.0% lost=  0.1% out=  60.0fps gapStd= 1.41 even= 50.2% srcDrop=0
+  LOCK                   lat=  25.8ms p99lat=  34.0 jitter= 5.31ms p99dev= 9.97 repeat= 33.4% back= 0.0% lost=  0.1% out=  60.0fps gapStd= 1.41 even= 50.2% srcDrop=0
+
+40fps->120Hz x3 arrival jitter
+  old                    lat=  41.8ms p99lat=  50.0 jitter= 1.31ms p99dev= 8.20 repeat=  0.6% back= 0.0% lost=  0.6% out= 120.0fps gapStd= 0.92 even= 99.4% srcDrop=0
+  LOCK                   lat=  41.8ms p99lat=  50.0 jitter= 1.31ms p99dev= 8.20 repeat=  0.6% back= 0.0% lost=  0.6% out= 120.0fps gapStd= 0.92 even= 99.4% srcDrop=0
+
+30fps->120Hz x3 heavy GPU-contended
+  old                    lat=  64.4ms p99lat=  97.3 jitter= 9.65ms p99dev=33.10 repeat= 26.8% back= 0.0% lost=  2.2% out=  89.8fps gapStd= 2.94 even= 66.0% srcDrop=5
+  LOCK                   lat=  64.4ms p99lat=  97.3 jitter= 9.65ms p99dev=33.10 repeat= 26.8% back= 0.0% lost=  2.2% out=  89.8fps gapStd= 2.94 even= 66.0% srcDrop=5
+
+30fps->120Hz x2 heavy GPU-contended
+  old                    lat=  50.1ms p99lat=  66.6 jitter= 6.21ms p99dev=16.00 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.14 even= 89.1% srcDrop=0
+  LOCK                   lat=  51.1ms p99lat=  66.4 jitter= 6.02ms p99dev=13.96 repeat= 50.0% back= 0.0% lost=  0.0% out=  60.0fps gapStd= 2.94 even= 89.8% srcDrop=0

@@ -1,7 +1,9 @@
-[submodule "lsfg-vk-android"]
-	path = lsfg-vk-android
-	url = https://github.com/FrankBarretta/lsfg-vk-android.git
-	branch = release
-[submodule "LSFG-Android-Application"]
-	path = LSFG-Android-Application
-	url = https://github.com/FrankBarretta/LSFG-Android-Application.git
+[submodule "pe-parse"]
+	path = lsfg-vk-android/thirdparty/pe-parse
+	url = https://github.com/trailofbits/pe-parse
+[submodule "toml11"]
+	path = lsfg-vk-android/thirdparty/toml11
+	url = https://github.com/ToruNiina/toml11
+[submodule "volk"]
+	path = lsfg-vk-android/thirdparty/volk
+	url = https://github.com/zeux/volk

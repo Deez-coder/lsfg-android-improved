@@ -18,7 +18,7 @@ Delta::Delta(Vulkan& vk, std::array<std::array<Core::Image, 4>, 3> inImgs1,
         Core::Image inImg2,
         std::optional<Core::Image> optImg1,
         std::optional<Core::Image> optImg2,
-        std::optional<Core::Image> optImg3)
+        std::optional<Core::Image> optImg3, std::optional<size_t> onlyPass)
         : inImgs1(std::move(inImgs1)), inImg2(std::move(inImg2)),
           optImg1(std::move(optImg1)), optImg2(std::move(optImg2)),
           optImg3(std::move(optImg3)) {
@@ -94,6 +94,11 @@ Delta::Delta(Vulkan& vk, std::array<std::array<Core::Image, 4>, 3> inImgs1,
         this->tempImgs2.at(i) = Core::Image(vk.device, extent);
     }
 
+    for (size_t i = 0; i < 2; i++) {
+        this->lateImgs1.at(i) = vk.batched ? Core::Image(vk.device, extent) : this->tempImgs1.at(i);
+        this->lateImgs2.at(i) = vk.batched ? Core::Image(vk.device, extent) : this->tempImgs2.at(i);
+    }
+
     this->outImg1 = Core::Image(vk.device,
         { extent.width, extent.height },
         VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -104,6 +109,7 @@ Delta::Delta(Vulkan& vk, std::array<std::array<Core::Image, 4>, 3> inImgs1,
     // hook up shaders
     for (size_t pass_idx = 0; pass_idx < vk.generationCount; pass_idx++) {
         auto& pass = this->passes.emplace_back();
+        if (onlyPass.has_value() && *onlyPass != pass_idx) continue;
         pass.buffer = vk.resources.getBuffer(vk.device,
             static_cast<float>(pass_idx + 1) / static_cast<float>(vk.generationCount + 1),
             false, !this->optImg1.has_value());
@@ -167,36 +173,36 @@ Delta::Delta(Vulkan& vk, std::array<std::array<Core::Image, 4>, 3> inImgs1,
                 .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImgs1.at(i % 3))
                 .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->optImg1)
                 .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->optImg2)
-                .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs2.at(0))
-                .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs2.at(1))
+                .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->lateImgs2.at(0))
+                .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->lateImgs2.at(1))
                 .build();
         }
         pass.descriptorSets.at(4) = Core::DescriptorSet(vk.device, vk.descriptorPool,
             this->shaderModules.at(6));
         pass.descriptorSets.at(4).update(vk.device)
             .add(VK_DESCRIPTOR_TYPE_SAMPLER, this->samplers.at(0))
-            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->tempImgs2.at(0))
-            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->tempImgs2.at(1))
-            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs1.at(0))
-            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs1.at(1))
+            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->lateImgs2.at(0))
+            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->lateImgs2.at(1))
+            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->lateImgs1.at(0))
+            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->lateImgs1.at(1))
             .build();
         pass.descriptorSets.at(5) = Core::DescriptorSet(vk.device, vk.descriptorPool,
             this->shaderModules.at(7));
         pass.descriptorSets.at(5).update(vk.device)
             .add(VK_DESCRIPTOR_TYPE_SAMPLER, this->samplers.at(0))
-            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->tempImgs1.at(0))
-            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->tempImgs1.at(1))
-            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs2.at(0))
-            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs2.at(1))
+            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->lateImgs1.at(0))
+            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->lateImgs1.at(1))
+            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->lateImgs2.at(0))
+            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->lateImgs2.at(1))
             .build();
         pass.descriptorSets.at(6) = Core::DescriptorSet(vk.device, vk.descriptorPool,
             this->shaderModules.at(8));
         pass.descriptorSets.at(6).update(vk.device)
             .add(VK_DESCRIPTOR_TYPE_SAMPLER, this->samplers.at(0))
-            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->tempImgs2.at(0))
-            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->tempImgs2.at(1))
-            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs1.at(0))
-            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs1.at(1))
+            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->lateImgs2.at(0))
+            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->lateImgs2.at(1))
+            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->lateImgs1.at(0))
+            .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->lateImgs1.at(1))
             .build();
         pass.descriptorSets.at(7) = Core::DescriptorSet(vk.device, vk.descriptorPool,
             this->shaderModules.at(9));
@@ -204,8 +210,8 @@ Delta::Delta(Vulkan& vk, std::array<std::array<Core::Image, 4>, 3> inImgs1,
             .add(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, pass.buffer)
             .add(VK_DESCRIPTOR_TYPE_SAMPLER, this->samplers.at(0))
             .add(VK_DESCRIPTOR_TYPE_SAMPLER, this->samplers.at(2))
-            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->tempImgs1.at(0))
-            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->tempImgs1.at(1))
+            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->lateImgs1.at(0))
+            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->lateImgs1.at(1))
             .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->optImg3)
             .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->outImg2)
             .build();
@@ -283,8 +289,8 @@ void Delta::Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount, uint64
         .addW2R(this->inImgs1.at(frameCount % 3))
         .addW2R(this->optImg1)
         .addW2R(this->optImg2)
-        .addR2W(this->tempImgs2.at(0))
-        .addR2W(this->tempImgs2.at(1))
+        .addR2W(this->lateImgs2.at(0))
+        .addR2W(this->lateImgs2.at(1))
         .build();
 
     this->pipelines.at(5).bind(buf);
@@ -293,10 +299,10 @@ void Delta::Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount, uint64
 
     // seventh shader
     Utils::BarrierBuilder(buf)
-        .addW2R(this->tempImgs2.at(0))
-        .addW2R(this->tempImgs2.at(1))
-        .addR2W(this->tempImgs1.at(0))
-        .addR2W(this->tempImgs1.at(1))
+        .addW2R(this->lateImgs2.at(0))
+        .addW2R(this->lateImgs2.at(1))
+        .addR2W(this->lateImgs1.at(0))
+        .addR2W(this->lateImgs1.at(1))
         .build();
 
     this->pipelines.at(6).bind(buf);
@@ -305,10 +311,10 @@ void Delta::Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount, uint64
 
     // eighth shader
     Utils::BarrierBuilder(buf)
-        .addW2R(this->tempImgs1.at(0))
-        .addW2R(this->tempImgs1.at(1))
-        .addR2W(this->tempImgs2.at(0))
-        .addR2W(this->tempImgs2.at(1))
+        .addW2R(this->lateImgs1.at(0))
+        .addW2R(this->lateImgs1.at(1))
+        .addR2W(this->lateImgs2.at(0))
+        .addR2W(this->lateImgs2.at(1))
         .build();
     this->pipelines.at(7).bind(buf);
     pass.descriptorSets.at(5).bind(buf, this->pipelines.at(7));
@@ -316,10 +322,10 @@ void Delta::Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount, uint64
 
     // ninth shader
     Utils::BarrierBuilder(buf)
-        .addW2R(this->tempImgs2.at(0))
-        .addW2R(this->tempImgs2.at(1))
-        .addR2W(this->tempImgs1.at(0))
-        .addR2W(this->tempImgs1.at(1))
+        .addW2R(this->lateImgs2.at(0))
+        .addW2R(this->lateImgs2.at(1))
+        .addR2W(this->lateImgs1.at(0))
+        .addR2W(this->lateImgs1.at(1))
         .build();
 
     this->pipelines.at(8).bind(buf);
@@ -328,8 +334,8 @@ void Delta::Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount, uint64
 
     // tenth shader
     Utils::BarrierBuilder(buf)
-        .addW2R(this->tempImgs1.at(0))
-        .addW2R(this->tempImgs1.at(1))
+        .addW2R(this->lateImgs1.at(0))
+        .addW2R(this->lateImgs1.at(1))
         .addW2R(this->optImg3)
         .addR2W(this->outImg2)
         .build();

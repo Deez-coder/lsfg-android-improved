@@ -159,7 +159,20 @@ void Utils::cmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* dep)
         static_cast<uint32_t>(imgBarriers.size()), imgBarriers.data());
 }
 
+// While dispatches are being collected the graph works out the barriers itself; only the first-use
+// layout transition has to be passed on.
+bool BarrierBuilder::deferTransition(Core::Image& image) {
+    auto* graph = this->commandBuffer->deferred();
+    if (!graph) return false;
+    if (image.getLayout() != VK_IMAGE_LAYOUT_GENERAL) {
+        graph->transition(image.handle(), image.getAspectFlags(), image.getLayout());
+        image.setLayout(VK_IMAGE_LAYOUT_GENERAL);
+    }
+    return true;
+}
+
 BarrierBuilder& BarrierBuilder::addR2W(Core::Image& image) {
+    if (this->deferTransition(image)) return *this;
     this->barriers.emplace_back(VkImageMemoryBarrier2 {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -181,6 +194,7 @@ BarrierBuilder& BarrierBuilder::addR2W(Core::Image& image) {
 }
 
 BarrierBuilder& BarrierBuilder::addW2R(Core::Image& image) {
+    if (this->deferTransition(image)) return *this;
     this->barriers.emplace_back(VkImageMemoryBarrier2 {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -202,6 +216,7 @@ BarrierBuilder& BarrierBuilder::addW2R(Core::Image& image) {
 }
 
 void BarrierBuilder::build() const {
+    if (this->commandBuffer->deferred()) return;
     const VkDependencyInfo dependencyInfo = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .imageMemoryBarrierCount = static_cast<uint32_t>(this->barriers.size()),

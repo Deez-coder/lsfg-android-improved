@@ -12,6 +12,7 @@ constexpr int kErrDllUnreadable = -1;
 constexpr int kErrMissingResource = -2;
 constexpr int kErrTranslationFailed = -3;
 constexpr int kErrWriteFailed = -4;
+constexpr int kErrNoSpirv = -5;  // DLL has only DXBC (Lossless Scaling 3.3+) and this build cannot translate it
 
 // Parses Lossless.dll at [dllPath], extracts every RCDATA resource that LSFG
 // uses, and writes one file per resource. Three caches get populated:
@@ -26,7 +27,11 @@ constexpr int kErrWriteFailed = -4;
 // without VMM, so on devices that lack vulkanMemoryModel (Mali Bifrost/Valhall)
 // the render loop can prefer it over the dxvk path and stay clear of
 // VK_ERROR_DEVICE_LOST on first dispatch.
-int extract_dll_to_spirv(const std::string &dllPath, const std::string &cacheDir);
+// When dllSha256 names the one DLL build the LSFG 4 engine supports, also writes
+// <cacheDir>/lsfg4.pack with that model's shader resources (401..432).
+int extract_dll_to_spirv(const std::string &dllPath, const std::string &cacheDir,
+                         const std::string &dllSha256 = "");
+std::vector<uint8_t> load_lsfg4_pack(const std::string &cacheDir);
 
 // Source identifier for load_cached_spirv. Replaces the previous bool useFp16.
 enum class ShaderCache {

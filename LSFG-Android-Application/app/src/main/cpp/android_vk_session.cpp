@@ -1,4 +1,6 @@
 #include "android_vk_session.hpp"
+
+#include <atomic>
 #include "android_shader_loader.hpp"
 
 #include <volk.h>
@@ -16,6 +18,13 @@
 #define LOGI(...) ::lsfg_android::ring_logf(LOG_TAG, ANDROID_LOG_INFO,  __VA_ARGS__)
 
 namespace lsfg_android {
+
+std::atomic<bool> g_session_high_priority{true};
+
+void set_session_high_priority(bool enable) {
+    g_session_high_priority.store(enable, std::memory_order_relaxed);
+}
+
 
 namespace {
 
@@ -272,7 +281,22 @@ int create_session(VulkanSession &out) {
             }
         }
     }
+    // HIGH global queue priority: the copy/blit work shares the GPU with the
+    // game; at default priority it queues behind the game's own submissions.
+    // Dropped again below if vkCreateDevice refuses it.
+    const bool wantHighPrio = g_session_high_priority.load(std::memory_order_relaxed) &&
+        has_extension(avail, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
+    if (wantHighPrio) enabledExts.push_back(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
     out.hasSwapchain = hasSurfaceExts && hasSwapchainDevExt;
+    // Display timing (present -> on-screen timestamps) needs the swapchain extension.
+#if LSFG_TEST_TOOLS
+    const bool wantDisplayTiming = out.hasSwapchain &&
+        has_extension(avail, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+    if (wantDisplayTiming) enabledExts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+    LOGI("  [%s] %s", wantDisplayTiming ? "Y" : "N", VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+#else
+    const bool wantDisplayTiming = false;
+#endif
     if (!out.hasSwapchain) {
         LOGW("WSI path disabled (surface=%d, swapchain=%d); falling back to CPU blit for output",
              (int)hasSurfaceExts, (int)hasSwapchainDevExt);
@@ -356,13 +380,18 @@ int create_session(VulkanSession &out) {
     };
 
     const float prio = 1.0f;
-    const VkDeviceQueueCreateInfo qInfo{
+    VkDeviceQueueGlobalPriorityCreateInfoEXT globalPrio{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT,
+        .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT,
+    };
+    VkDeviceQueueCreateInfo qInfo{
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .pNext = wantHighPrio ? &globalPrio : nullptr,
         .queueFamilyIndex = out.computeFamilyIdx,
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
-    const VkDeviceCreateInfo devInfo{
+    VkDeviceCreateInfo devInfo{
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &ycbcr,
         .queueCreateInfoCount = 1,
@@ -370,13 +399,35 @@ int create_session(VulkanSession &out) {
         .enabledExtensionCount = static_cast<uint32_t>(enabledExts.size()),
         .ppEnabledExtensionNames = enabledExts.data(),
     };
-    if (vkCreateDevice(out.physicalDevice, &devInfo, nullptr, &out.device) != VK_SUCCESS) {
-        LOGE("vkCreateDevice failed");
+    VkResult devRes = vkCreateDevice(out.physicalDevice, &devInfo, nullptr, &out.device);
+    out.queueHighPriority = wantHighPrio && devRes == VK_SUCCESS;
+    if (wantHighPrio && devRes != VK_SUCCESS) {
+        LOGW("HIGH queue priority refused by driver (rc=%d) - retrying with default", (int)devRes);
+        for (auto it = enabledExts.begin(); it != enabledExts.end(); ++it) {
+            if (std::strcmp(*it, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) == 0) {
+                enabledExts.erase(it);
+                break;
+            }
+        }
+        qInfo.pNext = nullptr;
+        devInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExts.size());
+        devInfo.ppEnabledExtensionNames = enabledExts.data();
+        out.device = VK_NULL_HANDLE;
+        devRes = vkCreateDevice(out.physicalDevice, &devInfo, nullptr, &out.device);
+    }
+    if (devRes != VK_SUCCESS) {
+        LOGE("vkCreateDevice failed rc=%d", (int)devRes);
         return kSessionDeviceCreateFailed;
     }
     // Populate per-device table — these pointers stay valid for our device
     // even after framegen's volkLoadDevice() clobbers the globals.
     volkLoadDeviceTable(&out.fn, out.device);
+    if (wantDisplayTiming) {
+        out.pfnGetPastPresentationTimingGOOGLE =
+            reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+                vkGetDeviceProcAddr(out.device, "vkGetPastPresentationTimingGOOGLE"));
+        out.hasDisplayTiming = out.pfnGetPastPresentationTimingGOOGLE != nullptr;
+    }
 
     out.fn.vkGetDeviceQueue(out.device, out.computeFamilyIdx, 0, &out.computeQueue);
 
@@ -418,10 +469,27 @@ int create_session(VulkanSession &out) {
     }
     out.ringNext = 0;
 
-    LOGI("Vulkan session ready (compute family=%u, %zu extensions, robustness2=%s, swapchain=%s)",
+    {
+        const VkCommandBufferAllocateInfo copyAi{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = out.commandPool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        const VkFenceCreateInfo copyFi{ .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (out.fn.vkAllocateCommandBuffers(out.device, &copyAi, &out.copyCb) != VK_SUCCESS ||
+                out.fn.vkCreateFence(out.device, &copyFi, nullptr, &out.copyFence) != VK_SUCCESS) {
+            LOGE("copy command buffer / fence creation failed");
+            return kSessionDeviceCreateFailed;
+        }
+        out.copyFenceArmed = false;
+    }
+
+    LOGI("Vulkan session ready (compute family=%u, %zu extensions, robustness2=%s, swapchain=%s, queuePrio=%s)",
          out.computeFamilyIdx, enabledExts.size(),
          out.hasRobustness2 ? "yes" : "no",
-         out.hasSwapchain ? "yes" : "no");
+         out.hasSwapchain ? "yes" : "no",
+         out.queueHighPriority ? "HIGH" : "default");
     return kOk;
 }
 
@@ -527,6 +595,15 @@ void destroy_session(VulkanSession &s) {
                 }
             }
         }
+        if (s.fn.vkDestroyFence != nullptr && s.copyFence != VK_NULL_HANDLE) {
+            if (s.copyFenceArmed && s.fn.vkWaitForFences != nullptr) {
+                s.fn.vkWaitForFences(s.device, 1, &s.copyFence, VK_TRUE, 500ULL * 1'000'000ULL);
+            }
+            s.fn.vkDestroyFence(s.device, s.copyFence, nullptr);
+            s.copyFence = VK_NULL_HANDLE;
+            s.copyFenceArmed = false;
+            s.copyCb = VK_NULL_HANDLE;
+        }
         if (s.fn.vkDestroyFence != nullptr) {
             for (uint32_t i = 0; i < kCommandRingSize; ++i) {
                 if (s.ringFences[i] != VK_NULL_HANDLE) {
@@ -560,6 +637,9 @@ void destroy_session(VulkanSession &s) {
     s.hasRobustness2 = false;
     s.hasQueueFamilyForeign = false;
     s.hasSwapchain = false;
+    s.hasDisplayTiming = false;
+    s.pfnGetPastPresentationTimingGOOGLE = nullptr;
+    s.queueHighPriority = false;
     s.ringNext = 0;
     s.ringCommandBuffers.fill(VK_NULL_HANDLE);
     s.ringFences.fill(VK_NULL_HANDLE);

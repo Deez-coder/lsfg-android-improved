@@ -79,7 +79,7 @@ private val tutorialSteps: List<TutorialStep> = listOf(
 
     TutorialStep(
         title = "1. Accessibility permissions — Step 1",
-        description = "LSFG-Android needs accessibility permissions to drive the overlay and frame generation correctly. Open your device's Accessibility settings either directly from the system Settings app, or by tapping the accessibility icon in the top-right corner of the LSFG-Android home screen.",
+        description = "LSFG Android Improved needs accessibility permissions to drive the overlay and frame generation correctly. Open your device's Accessibility settings either directly from the system Settings app, or by tapping the accessibility icon in the top-right corner of the LSFG Android Improved home screen.",
         image = R.drawable.tutorial_step_1,
     ),
 
@@ -91,13 +91,13 @@ private val tutorialSteps: List<TutorialStep> = listOf(
 
     TutorialStep(
         title = "1. Accessibility permissions — Step 3",
-        description = "Toggle the accessibility permission on for LSFG-Android, exactly as shown in the screenshot.",
+        description = "Toggle the accessibility permission on for LSFG Android Improved, exactly as shown in the screenshot.",
         image = R.drawable.tutorial_step_3,
     ),
 
     TutorialStep(
         title = "1. Accessibility permissions — Step 4",
-        description = "If the toggle won't turn on, your device is likely blocking restricted settings for sideloaded apps. Open the Android app info screen for LSFG-Android and look at the top-right corner — you'll see a menu icon (highlighted by the red square in the screenshot). Tap it and enable the option that appears (usually \"Allow restricted settings\"). Once done, go back and repeat the previous step — the accessibility toggle will now turn on.",
+        description = "If the toggle won't turn on, your device is likely blocking restricted settings for sideloaded apps. Open the Android app info screen for LSFG Android Improved and look at the top-right corner — you'll see a menu icon (highlighted by the red square in the screenshot). Tap it and enable the option that appears (usually \"Allow restricted settings\"). Once done, go back and repeat the previous step — the accessibility toggle will now turn on.",
         image = R.drawable.tutorial_step_4,
     ),
 
@@ -193,7 +193,7 @@ private val tutorialSteps: List<TutorialStep> = listOf(
 
     TutorialStep(
         title = "6. Starting the overlay — Step 2",
-        description = "On some Android devices a screen-sharing picker may appear at this point. When it does, choose to share the same app you already selected as the target inside LSFG-Android — not the entire screen.",
+        description = "On some Android devices a screen-sharing picker may appear at this point. When it does, choose to share the same app you already selected as the target inside LSFG Android Improved — not the entire screen.",
         image = R.drawable.tutorial_step_20,
     ),
 

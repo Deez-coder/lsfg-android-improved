@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LSFG Improved Test</string>
+    <string name="launcher_name">LSFG Test</string>
+    <!-- Distinct from the official app's "LSFG Touch Passthrough" so the two entries in
+         Settings > Accessibility can be told apart. -->
+    <string name="accessibility_service_label">LSFG Improved Test Touch Passthrough</string>
+</resources>

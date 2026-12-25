@@ -37,6 +37,8 @@ namespace LSFG::Core {
         /// Get the compute queue.
         [[nodiscard]] VkQueue getComputeQueue() const { return this->computeQueue; }
         /// Whether the device supports null image descriptors.
+        /// Nanoseconds per timestamp tick, 0 if the compute queue has no timestamps.
+        [[nodiscard]] float getTimestampPeriod() const { return this->timestampPeriod; }
         [[nodiscard]] bool supportsNullDescriptor() const { return this->nullDescriptorSupported; }
         /// Valid sampled image used for optional bindings when nullDescriptor is absent.
         [[nodiscard]] const Image& getFallbackDescriptorImage() const;
@@ -54,6 +56,7 @@ namespace LSFG::Core {
         uint32_t computeFamilyIdx{0};
 
         VkQueue computeQueue{};
+        float timestampPeriod{0.0F};
         bool nullDescriptorSupported{false};
         std::shared_ptr<Image> fallbackDescriptorImage;
     };

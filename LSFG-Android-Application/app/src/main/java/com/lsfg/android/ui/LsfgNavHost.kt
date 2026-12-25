@@ -21,6 +21,7 @@ object Routes {
     const val AUTOMATIC_OVERLAY = "automatic_overlay"
     const val TUTORIAL = "tutorial"
     const val BENCHMARK = "benchmark"
+    const val APP_PRESETS = "app_presets"
 }
 
 private const val ANIM_MS = 240
@@ -53,5 +54,6 @@ fun LsfgNavHost(navController: NavHostController) {
         composable(Routes.AUTOMATIC_OVERLAY) { AutomaticOverlayScreen(navController) }
         composable(Routes.TUTORIAL) { TutorialScreen(navController) }
         composable(Routes.BENCHMARK) { BenchmarkScreen(navController) }
+        composable(Routes.APP_PRESETS) { AppPresetsScreen(navController) }
     }
 }

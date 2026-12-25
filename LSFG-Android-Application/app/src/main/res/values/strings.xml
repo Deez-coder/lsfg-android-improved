@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">LSFG Android</string>
-    <string name="accessibility_service_label">LSFG Touch Passthrough</string>
+    <string name="app_name">LSFG Android Improved</string>
+    <!-- Under the icon, where the full name would be cut off to the original app's name. -->
+    <string name="launcher_name">LSFG Improved</string>
+    <string name="accessibility_service_label">LSFG Improved Touch Passthrough</string>
     <string name="accessibility_service_description">Forwards touch events from the LSFG overlay to the underlying app so you can interact with games while the frame-generation overlay is visible.</string>
 
     <string name="notif_channel_session">LSFG Session</string>
@@ -36,11 +38,11 @@
     <string name="nav_app">Target app</string>
     <string name="nav_start">Start session</string>
     <string name="nav_tutorial">Tutorial</string>
-    <string name="tutorial_subtitle">How to use LSFG-Android</string>
+    <string name="tutorial_subtitle">How to use LSFG Android Improved</string>
     <string name="tutorial_intro">Follow these steps to get the most out of frame generation. Tap any screenshot to view it full size.</string>
     <string name="tutorial_empty">Tutorial content will be added soon. Drop your screenshots in res/drawable-nodpi and reference them in TutorialScreen.kt.</string>
     <string name="tutorial_prompt_title">View the tutorial?</string>
-    <string name="tutorial_prompt_body">Welcome to LSFG-Android! It is strongly recommended to read the tutorial before using the app — it walks you through accessibility permissions, loading Lossless.dll, picking a target app and the overlay menu.\n\nYou can always reopen the tutorial later from the Tutorial entry on the home screen.</string>
+    <string name="tutorial_prompt_body">Welcome to LSFG Android Improved! It is strongly recommended to read the tutorial before using the app — it walks you through accessibility permissions, loading Lossless.dll, picking a target app and the overlay menu.\n\nYou can always reopen the tutorial later from the Tutorial entry on the home screen.</string>
     <string name="tutorial_prompt_view">View tutorial</string>
     <string name="tutorial_prompt_skip">Skip for now</string>
 

@@ -75,6 +75,8 @@ namespace LSFG::Utils {
         /// Finish building the barrier
         void build() const;
     private:
+        bool deferTransition(Core::Image& image);
+
         const Core::CommandBuffer* commandBuffer;
 
         std::vector<VkImageMemoryBarrier2> barriers;
@@ -117,6 +119,8 @@ namespace LSFG {
         uint64_t generationCount;
         float flowScale;
         bool isHdr;
+        /// Batched dispatches, see core/dispatchgraph.hpp. Fixed for the life of the device.
+        bool batched{false};
 
         Pool::ShaderPool shaders;
         Pool::ResourcePool resources;

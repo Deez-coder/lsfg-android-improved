@@ -6,6 +6,7 @@
 #include "core/commandbuffer.hpp"
 #include "core/image.hpp"
 
+#include <algorithm>
 #include <vector>
 #include <utility>
 #include <cstddef>
@@ -15,11 +16,12 @@ using namespace LSFG_3_1P::Shaders;
 
 Generate::Generate(Vulkan& vk,
     Core::Image inImg1, Core::Image inImg2,
-    Core::Image inImg3, Core::Image inImg4, Core::Image inImg5,
+    std::vector<Core::Image> inImgs3, std::vector<Core::Image> inImgs4,
+    std::vector<Core::Image> inImgs5,
     const std::vector<int>& fds, VkFormat format)
         : inImg1(std::move(inImg1)), inImg2(std::move(inImg2)),
-          inImg3(std::move(inImg3)), inImg4(std::move(inImg4)),
-          inImg5(std::move(inImg5)) {
+          inImgs3(std::move(inImgs3)), inImgs4(std::move(inImgs4)),
+          inImgs5(std::move(inImgs5)) {
     // create resources
     this->shaderModule = vk.shaders.getShader(vk.device, "p_generate",
         { { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER },
@@ -51,9 +53,9 @@ Generate::Generate(Vulkan& vk,
                 .add(VK_DESCRIPTOR_TYPE_SAMPLER, this->samplers)
                 .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, j == 0 ? this->inImg2 : this->inImg1)
                 .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, j == 0 ? this->inImg1 : this->inImg2)
-                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImg3)
-                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImg4)
-                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImg5)
+                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImgs3.at(std::min(i, this->inImgs3.size() - 1)))
+                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImgs4.at(std::min(i, this->inImgs4.size() - 1)))
+                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImgs5.at(std::min(i, this->inImgs5.size() - 1)))
                 .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->outImgs.at(i))
                 .build();
         }
@@ -71,9 +73,9 @@ void Generate::Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount, uin
     Utils::BarrierBuilder(buf)
         .addW2R(this->inImg1)
         .addW2R(this->inImg2)
-        .addW2R(this->inImg3)
-        .addW2R(this->inImg4)
-        .addW2R(this->inImg5)
+        .addW2R(this->inImgs3.at(std::min<size_t>(pass_idx, this->inImgs3.size() - 1)))
+        .addW2R(this->inImgs4.at(std::min<size_t>(pass_idx, this->inImgs4.size() - 1)))
+        .addW2R(this->inImgs5.at(std::min<size_t>(pass_idx, this->inImgs5.size() - 1)))
         .addR2W(this->outImgs.at(pass_idx))
         .build();
 
@@ -84,11 +86,12 @@ void Generate::Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount, uin
 
 Generate::Generate(Vulkan& vk,
     Core::Image inImg1, Core::Image inImg2,
-    Core::Image inImg3, Core::Image inImg4, Core::Image inImg5,
+    std::vector<Core::Image> inImgs3, std::vector<Core::Image> inImgs4,
+    std::vector<Core::Image> inImgs5,
     std::vector<Core::Image> outImgs)
         : inImg1(std::move(inImg1)), inImg2(std::move(inImg2)),
-          inImg3(std::move(inImg3)), inImg4(std::move(inImg4)),
-          inImg5(std::move(inImg5)),
+          inImgs3(std::move(inImgs3)), inImgs4(std::move(inImgs4)),
+          inImgs5(std::move(inImgs5)),
           outImgs(std::move(outImgs)) {
     this->shaderModule = vk.shaders.getShader(vk.device, "p_generate",
         { { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER },
@@ -112,9 +115,9 @@ Generate::Generate(Vulkan& vk,
                 .add(VK_DESCRIPTOR_TYPE_SAMPLER, this->samplers)
                 .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, j == 0 ? this->inImg2 : this->inImg1)
                 .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, j == 0 ? this->inImg1 : this->inImg2)
-                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImg3)
-                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImg4)
-                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImg5)
+                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImgs3.at(std::min(i, this->inImgs3.size() - 1)))
+                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImgs4.at(std::min(i, this->inImgs4.size() - 1)))
+                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImgs5.at(std::min(i, this->inImgs5.size() - 1)))
                 .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->outImgs.at(i))
                 .build();
         }

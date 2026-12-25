@@ -7,7 +7,7 @@ project(lsfg-vk-framegen
     DESCRIPTION "Lossless Scaling Frame Generation Backend"
     LANGUAGES CXX)
 
-file(GLOB SOURCES
+file(GLOB SOURCES CONFIGURE_DEPENDS
     "src/common/*.cpp"
     "src/config/*.cpp"
     "src/core/*.cpp"

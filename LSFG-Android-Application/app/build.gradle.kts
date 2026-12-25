@@ -4,6 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// -PshareBuild=true: build for distribution. Leaves out LSFG 4 and the testing tools (extra
+// benchmark modes, display-timing probe and diagnostics) at compile time.
+val shareBuild = (project.findProperty("shareBuild") as String?) == "true"
+
 android {
     namespace = "com.lsfg.android"
     compileSdk = 35
@@ -13,8 +17,9 @@ android {
         applicationId = "com.lsfg.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.2"
+        versionCode = 2
+        versionName = "0.2.0-beta1"
+        buildConfigField("boolean", "TEST_TOOLS", (!shareBuild).toString())
 
         // ABI filtering is handled by the splits { abi } block below (which
         // both restricts the build set to arm64-v8a/x86_64 and emits per-ABI
@@ -34,6 +39,7 @@ android {
                     "-fdata-sections"
                 )
                 arguments += listOf(
+                    "-DLSFG_TEST_TOOLS=${if (shareBuild) 0 else 1}",
                     "-DANDROID_STL=c++_shared",
                     "-DANDROID_PLATFORM=android-29",
                     "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--gc-sections,--icf=safe"
@@ -84,6 +90,8 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             isDebuggable = false
+            // Own identity: installs next to the original app and next to our debug build.
+            applicationIdSuffix = ".improved"
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -105,6 +113,9 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // Installs next to the original app and next to the release build.
+            applicationIdSuffix = ".opt"
+            versionNameSuffix = "-test"
         }
     }
 
@@ -151,4 +162,5 @@ dependencies {
     implementation("com.github.topjohnwu.libsu:service:5.3.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+    testImplementation("junit:junit:4.13.2")
 }

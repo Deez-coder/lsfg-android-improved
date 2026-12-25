@@ -23,7 +23,10 @@ import com.lsfg.android.R
 import com.lsfg.android.benchmark.BenchmarkController
 import com.lsfg.android.benchmark.BenchmarkLogWriter
 import com.lsfg.android.prefs.CaptureSource
+import com.lsfg.android.autotune.AutoTuneController
+import com.lsfg.android.prefs.AppPresets
 import com.lsfg.android.prefs.LsfgPreferences
+import com.lsfg.android.ui.refreshConfigState
 import com.lsfg.android.prefs.PacingDefaults
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -90,6 +93,10 @@ class LsfgForegroundService : Service() {
     private var pendingFpsCounter: Boolean = false
     @Volatile
     private var benchmarkRequested: Boolean = false
+    private var autoTuneRequested: Boolean = false
+    /** Kept apart from targetPkgPending, which is cleared once the game has been launched. */
+    private var autoTunePkg: String? = null
+    private var autoTunePrompt: AutoTunePrompt? = null
     @Volatile
     private var benchmarkStarted: Boolean = false
     /** Polls [BenchmarkController.currentState] to feed the in-overlay
@@ -181,6 +188,10 @@ class LsfgForegroundService : Service() {
         // crashes when settings stop applying" symptom.
         shuttingDown = true
         stopBenchmarkProgressPoller()
+        autoTunePrompt?.hide()
+        autoTunePrompt = null
+        mainHandler.removeCallbacks(autoTuneProgress)
+        AutoTuneController.cancel()
         // Wait on the latch instead of polling — frees the Main thread looper
         // to deliver pending input events instead of sleeping in 20 ms ticks.
         val latch = reinitDoneLatch
@@ -212,6 +223,11 @@ class LsfgForegroundService : Service() {
         // The session is gone — the launcher dot may want to re-appear if the
         // target app is still in the foreground.
         AutoOverlayController.onSessionStopped(applicationContext)
+        // The app's own screens show the settings of the app picked there.
+        sessionRunning = false
+        val p = LsfgPreferences(this)
+        AppPresets(this).switchTo(p.load().targetPackage)
+        refreshConfigState(p)
     }
 
     private fun handleStart(intent: Intent) {
@@ -253,6 +269,15 @@ class LsfgForegroundService : Service() {
             intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
         }
         val targetPkg = intent.getStringExtra(EXTRA_TARGET_PACKAGE)
+        sessionRunning = true
+        // Before anything reads the settings: use this app's own preset if it has one.
+        if (AppPresets(this).switchTo(targetPkg)) {
+            LsfgLog.i(TAG, "settings now belong to ${AppPresets(this).owner ?: "default"}")
+            refreshConfigState(LsfgPreferences(this))
+        }
+        autoTuneRequested = intent.getBooleanExtra(EXTRA_AUTO_TUNE, false) && targetPkg != null
+        autoTunePkg = targetPkg
+        LsfgPreferences.sessionOverride = null
         val initialFpsCounter = intent.getBooleanExtra(EXTRA_FPS_COUNTER, false)
         benchmarkRequested = intent.getBooleanExtra(EXTRA_BENCHMARK_REQUESTED, false)
         benchmarkStarted = false
@@ -273,6 +298,7 @@ class LsfgForegroundService : Service() {
                 it.registerCallback(object : MediaProjection.Callback() {
                     override fun onStop() {
                         LsfgLog.i(TAG, "MediaProjection.onStop")
+                        AutoTuneController.cancel("Android stopped the screen capture.")
                         stopSelf()
                     }
                 }, mainHandler)
@@ -326,7 +352,9 @@ class LsfgForegroundService : Service() {
         // toggle persists `lsfgEnabled`; we mirror that into the bypass path (lsfgEnabled=false ⇒
         // bypass=true ⇒ raw passthrough).
         val persistedLsfgEnabled = com.lsfg.android.prefs.LsfgPreferences(this).load().lsfgEnabled
-        if (!persistedLsfgEnabled) {
+        if (autoTuneRequested) {
+            runCatching { NativeBridge.setBypass(false) }
+        } else if (!persistedLsfgEnabled) {
             cap?.frameGenBypass = true
             runCatching { NativeBridge.setBypass(true) }
                 .onFailure { LsfgLog.w(TAG, "initial setBypass failed", it) }
@@ -358,6 +386,7 @@ class LsfgForegroundService : Service() {
 
             if (!initialCaptureStarted) {
                 initialCaptureStarted = true
+                val (rw, rh) = renderDims(w, h)
                 // CRITICAL ORDER (Android 14+ MediaTek/PowerVR):
                 // getMediaProjection() opens a short window (~200 ms on some OEMs)
                 // during which we MUST call createVirtualDisplay, or the system
@@ -372,21 +401,22 @@ class LsfgForegroundService : Service() {
                 if (cap != null) {
                     LsfgLog.i(TAG, "Starting ImageReader capture first to consume MediaProjection token")
                     cap.setLsfgNativeInputEnabled(false)
-                    cap.setLsfgMode(w, h)
+                    cap.setLsfgMode(rw, rh)
                 }
                 ov.updateStatus("LSFG: starting ${w}×${h}…")
 
-                val cfg = LsfgPreferences(this).load()
+                val cfg = LsfgPreferences(this).loadForSession()
                 val cacheDir = File(filesDir, "spirv").absolutePath
                 val pacing = PacingDefaults.forPreset(
                     cfg.pacingPreset,
                     PacingDefaults.Params(cfg.emaAlpha, cfg.outlierRatio, cfg.vsyncSlackMs, cfg.queueDepth),
                 )
+                runCatching { NativeBridge.setOptimizationFlags(LsfgPreferences(this).optimizationFlags()) }
                 val rc = runCatching {
                     NativeBridge.initContext(
                         cacheDir = cacheDir,
-                        width = w,
-                        height = h,
+                        width = rw,
+                        height = rh,
                         multiplier = cfg.multiplier,
                         flowScale = cfg.flowScale,
                         performance = cfg.performanceMode,
@@ -422,13 +452,18 @@ class LsfgForegroundService : Service() {
                     LsfgLog.w(TAG, "initContext threw", e)
                     -1
                 }
+                if (autoTuneRequested && rc != 0) {
+                    LsfgLog.w(TAG, "auto setup: frame generation unavailable, rc=$rc")
+                    AutoTuneController.fail("Frame generation could not start on this device.")
+                    mainHandler.post { autoTuneHooks.onFinished() }
+                }
                 when {
                     rc == 0 -> {
                         // Framegen active: the ImageReader path is already running;
                         // now allow frames into the native render loop.
                         lsfgContextActive = true
-                        activeRenderW = w
-                        activeRenderH = h
+                        activeRenderW = rw
+                        activeRenderH = rh
                         cap?.setLsfgNativeInputEnabled(true)
                         if (isPrivilegedCapture) {
                             pendingPrivilegedVideoStart = ShizukuVideoStart(w, h, cfg)
@@ -439,6 +474,7 @@ class LsfgForegroundService : Service() {
                         // framegen has reached steady state. The controller runs
                         // on its own thread; we resume normal service handling.
                         maybeStartBenchmark()
+                        if (autoTuneRequested) mainHandler.post { offerAutoTune() }
                     }
                     rc > 0 -> {
                         LsfgLog.w(TAG, "initContext rc=$rc — framegen disabled, staying in mirror mode")
@@ -511,13 +547,18 @@ class LsfgForegroundService : Service() {
                         }
                     }.onFailure { LsfgLog.w(TAG, "startFpsCounter failed", it) }
                 }
+            } else if (reinitInFlight) {
+                // The context is only gone for a moment. Mirroring now would put the capture display on
+                // the overlay's own window and make the GPU output fail; let the re-init pick this up.
+                LsfgLog.i(TAG, "Surface changed during a re-init -> another pass at ${w}x${h}")
+                reinitLsfgContext(w, h)
             } else if (!lsfgContextActive || activeRenderW == 0) {
                 // Mirror mode (framegen disabled or context not yet active): retarget
                 // the existing VirtualDisplay onto the new Surface. activeRenderW==0
                 // is our "running in mirror" sentinel — don't try to reinit the
                 // render loop, just keep the capture alive.
                 cap?.setSurface(surface, w, h)
-            } else if (w != activeRenderW || h != activeRenderH) {
+            } else if (renderDims(w, h).let { (rw, rh) -> rw != activeRenderW || rh != activeRenderH }) {
                 LsfgLog.i(TAG, "Surface geometry changed ${activeRenderW}x${activeRenderH} -> ${w}x${h}; reinitializing LSFG context")
                 reinitLsfgContext(w, h)
             }
@@ -629,6 +670,20 @@ class LsfgForegroundService : Service() {
      * Runs on a worker thread because destroyContext blocks on vkDeviceWaitIdle
      * and initContext can take 100-300ms while it recompiles the shader chain.
      */
+    /**
+     * Capture / framegen size for an overlay of [w]x[h]. Only MediaProjection capture can be
+     * scaled: the VirtualDisplay downsamples in SurfaceFlinger, whereas privileged capture
+     * paths deliver fixed-size buffers that must match the framegen buffers. Even sizes keep
+     * the aspect ratio within a pixel.
+     */
+    private fun renderDims(w: Int, h: Int): Pair<Int, Int> {
+        val p = LsfgPreferences(this)
+        val pct = p.sessionCapturePercent
+        if (pct >= 100 || p.load().captureSource != CaptureSource.MEDIA_PROJECTION) return w to h
+        fun scaled(v: Int) = (((v * pct / 100.0) / 2.0).toInt() * 2).coerceAtLeast(64)
+        return scaled(w) to scaled(h)
+    }
+
     private fun reinitLsfgContext(width: Int = lastSurfaceW, height: Int = lastSurfaceH) {
         if (shuttingDown) {
             LsfgLog.i(TAG, "reinitLsfgContext skipped — shutting down")
@@ -670,7 +725,7 @@ class LsfgForegroundService : Service() {
                 val targetH = pendingReinitH.takeIf { it > 0 } ?: height
                 pendingReinitW = 0
                 pendingReinitH = 0
-                val cfg = LsfgPreferences(this).load()
+                val cfg = LsfgPreferences(this).loadForSession()
                 LsfgLog.i(TAG, "Re-init LSFG context pass=$pass ${targetW}x${targetH} multiplier=${cfg.multiplier} flowScale=${cfg.flowScale} perf=${cfg.performanceMode} hdr=${cfg.hdrMode}")
 
                 if (lsfgContextActive) {
@@ -694,11 +749,13 @@ class LsfgForegroundService : Service() {
                     cfg.pacingPreset,
                     PacingDefaults.Params(cfg.emaAlpha, cfg.outlierRatio, cfg.vsyncSlackMs, cfg.queueDepth),
                 )
+                val (renderW, renderH) = renderDims(targetW, targetH)
+                runCatching { NativeBridge.setOptimizationFlags(LsfgPreferences(this).optimizationFlags()) }
                 val rc = runCatching {
                     NativeBridge.initContext(
                         cacheDir = cacheDir,
-                        width = targetW,
-                        height = targetH,
+                        width = renderW,
+                        height = renderH,
                         multiplier = cfg.multiplier,
                         flowScale = cfg.flowScale,
                         performance = cfg.performanceMode,
@@ -738,6 +795,8 @@ class LsfgForegroundService : Service() {
                     // Without this re-attach, blitOutputToWindow() short-circuits and
                     // the overlay freezes on whatever was last posted.
                     val surface = lastSurface
+                    // Move the capture off the overlay's window before the GPU output claims it.
+                    if (rc == 0) cap?.setLsfgMode(renderW, renderH)
                     if (surface != null) {
                         runCatching { NativeBridge.setOutputSurface(surface, targetW, targetH) }
                             .onFailure { LsfgLog.w(TAG, "setOutputSurface (re-init) failed", it) }
@@ -745,9 +804,8 @@ class LsfgForegroundService : Service() {
                         LsfgLog.w(TAG, "reinit: no cached surface to re-attach")
                     }
                     if (rc == 0) {
-                        activeRenderW = targetW
-                        activeRenderH = targetH
-                        cap?.setLsfgMode(targetW, targetH)
+                        activeRenderW = renderW
+                        activeRenderH = renderH
                         cap?.setLsfgNativeInputEnabled(true)
                         val reinitTarget = targetPkgPending ?: LsfgPreferences(this).load().targetPackage
                         startShizukuVideo(shizukuCapture, reinitTarget, targetW, targetH, cfg)
@@ -800,11 +858,46 @@ class LsfgForegroundService : Service() {
         BenchmarkController.start(applicationContext, object : BenchmarkController.Hooks {
             override fun requestReinit() {
                 // Mirror the live-drawer code path so the controller doesn't
-                // need to know about reinit internals.
-                mainHandler.post { reinitLsfgContext() }
+                // need to know about reinit internals. Size framegen from the CURRENT display, not
+                // from the last surface event: a stale (portrait) size here squeezes a landscape
+                // game into a thin strip (seen in a benchmark run).
+                mainHandler.post {
+                    val dm = android.util.DisplayMetrics()
+                    runCatching {
+                        val wm = getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager
+                        @Suppress("DEPRECATION")
+                        wm.defaultDisplay.getRealMetrics(dm)
+                    }
+                    val w = if (dm.widthPixels > 0) dm.widthPixels else lastSurfaceW
+                    val h = if (dm.heightPixels > 0) dm.heightPixels else lastSurfaceH
+                    if (w != lastSurfaceW || h != lastSurfaceH) {
+                        LsfgLog.w(TAG, "benchmark reinit: display is ${w}x${h} but last surface event was ${lastSurfaceW}x${lastSurfaceH}")
+                    }
+                    reinitLsfgContext(w, h)
+                }
             }
             override fun activeRenderWidth(): Int = activeRenderW
             override fun activeRenderHeight(): Int = activeRenderH
+            override fun setDirectDisplay(direct: Boolean): Boolean {
+                val ov = overlay ?: return false
+                val want = if (direct) 1 else 0
+                if (ov.surfaceReadyMode == want) return true
+                // Only swap when the view is of the other kind; if it is the right kind and merely
+                // waiting for its surface (rotation in progress), just wait.
+                if (ov.isDirectView() != direct) mainHandler.post { overlay?.switchDisplayMode(direct) }
+                // Wait for the new picture layer to get its surface (a few frames); the surface
+                // callbacks re-attach the native output by themselves.
+                val deadline = System.currentTimeMillis() + 8_000L
+                while (System.currentTimeMillis() < deadline) {
+                    if (ov.surfaceReadyMode == want) {
+                        try { Thread.sleep(400L) } catch (_: InterruptedException) { }
+                        return true
+                    }
+                    try { Thread.sleep(50L) } catch (_: InterruptedException) { return false }
+                }
+                LsfgLog.w(TAG, "setDirectDisplay($direct): surface did not become ready in time")
+                return false
+            }
             override fun targetPackage(): String? =
                 LsfgPreferences(this@LsfgForegroundService).load().targetPackage
             override fun vsyncPeriodNs(): Long {
@@ -881,7 +974,7 @@ class LsfgForegroundService : Service() {
                             BenchmarkController.Phase.SAMPLING -> "sampling"
                         }
                         val label = "Run ${st.runIndex + 1}/${st.totalRuns} · " +
-                            "${st.precision.label} ×${st.multiplier} — $phase"
+                            "${st.precision.label} ×${st.multiplier} · pipeline ${if (st.optimizedPipeline) "ON" else "OFF"}${st.pacingPreset?.let { " · $it" } ?: ""}${st.capturePct?.let { " · $it%" } ?: ""}${st.displayPath?.let { " · ${it.label}" } ?: ""} — $phase"
                         ov.updateBenchmarkProgress(label, elapsed, st.phaseDurationMs)
                         mainHandler.postDelayed(this, 200L)
                     }
@@ -908,6 +1001,70 @@ class LsfgForegroundService : Service() {
         val p = benchmarkProgressPoller
         benchmarkProgressPoller = null
         if (p != null) mainHandler.removeCallbacks(p)
+    }
+
+    /** Session is up: show the Start panel once and hand over to [AutoTuneController]. */
+    private fun offerAutoTune() {
+        if (shuttingDown || autoTunePrompt != null) return
+        val pkg = autoTunePkg ?: return
+        AutoTuneController.waitForUser()
+        autoTunePrompt = AutoTunePrompt(this, onStart = {
+            overlay?.setBenchmarkProgressVisible(true)
+            AutoTuneController.start(pkg, autoTuneHooks)
+            mainHandler.post(autoTuneProgress)
+        }, onCancel = { stopSelf() }).also { it.show() }
+    }
+
+    private val autoTuneProgress = object : Runnable {
+        override fun run() {
+            val st = AutoTuneController.state as? AutoTuneController.State.Running ?: return
+            val what = if (st.settings == null) "measuring the game" else "testing settings"
+            overlay?.updateBenchmarkProgress(
+                "Auto setup · step ${st.step} · $what · keep playing",
+                System.currentTimeMillis() - st.startedAtMs, st.durationMs)
+            mainHandler.postDelayed(this, 250L)
+        }
+    }
+
+    private val autoTuneHooks = object : AutoTuneController.Hooks {
+        override fun reinitAndWait(): Boolean {
+            val posted = CountDownLatch(1)
+            mainHandler.post {
+                val dm = android.util.DisplayMetrics()
+                @Suppress("DEPRECATION")
+                (getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay.getRealMetrics(dm)
+                reinitLsfgContext(dm.widthPixels, dm.heightPixels)
+                posted.countDown()
+            }
+            if (!posted.await(5, TimeUnit.SECONDS)) return false
+            if (reinitDoneLatch?.await(15, TimeUnit.SECONDS) == false) return false
+            return lsfgContextActive && activeRenderW > 0
+        }
+        override fun setPaused(paused: Boolean) {
+            runCatching { NativeBridge.setBypass(paused) }
+        }
+        @Suppress("DEPRECATION")
+        private fun display() = (getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay
+        override fun displayHz(): Double = display().refreshRate.toDouble()
+        override fun panelHz(): Double {
+            val d = display()
+            val now = d.mode
+            return d.supportedModes
+                .filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
+                .maxOfOrNull { it.refreshRate.toDouble() } ?: d.refreshRate.toDouble()
+        }
+        override fun canScaleCapture(): Boolean =
+            LsfgPreferences(this@LsfgForegroundService).load().captureSource == CaptureSource.MEDIA_PROJECTION
+        override fun onFinished() {
+            mainHandler.post {
+                // Back to our own screen, which shows the result.
+                packageManager.getLaunchIntentForPackage(packageName)?.let {
+                    runCatching { startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                        .onFailure { e -> LsfgLog.w(TAG, "could not reopen the app", e) }
+                }
+                stopSelf()
+            }
+        }
     }
 
     private fun launchTarget(pkg: String) {
@@ -1030,6 +1187,13 @@ class LsfgForegroundService : Service() {
         // control to BenchmarkController which runs three back-to-back passes
         // (multiplier x2/x3/x4) and produces a shareable report. The session
         // is stopped automatically when the report is ready.
+        const val EXTRA_AUTO_TUNE = "auto_tune"
+
+        /** True from session start to teardown; the app's screens must not swap settings meanwhile. */
+        @Volatile
+        var sessionRunning: Boolean = false
+            private set
+
         const val EXTRA_BENCHMARK_REQUESTED = "benchmark_requested"
 
         fun buildStartIntent(

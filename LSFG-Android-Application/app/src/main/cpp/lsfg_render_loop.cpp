@@ -8,15 +8,22 @@
 #include "nnapi_postprocess.hpp"
 #include "cpu_postprocess.hpp"
 
+#include "frame_pacer.hpp"
+#include "perf_hints.hpp"
+#include "surface_output.hpp"
+
 #include "lsfg_3_1.hpp"
 #include "lsfg_3_1p.hpp"
+#include "lsfg_tuning.hpp"
 
 #include <volk.h>
 
+#include <dlfcn.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/hardware_buffer.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -32,6 +39,11 @@
 #include <dlfcn.h>
 
 #include "crash_reporter.hpp"
+#ifdef LSFG_HAVE_LSFG4
+#include "lsfg4_android.h"
+#else
+struct Lsfg4Engine;
+#endif
 
 #define LOG_TAG "lsfg-vk-loop"
 #define LOGE(...) ::lsfg_android::ring_logf(LOG_TAG, ANDROID_LOG_ERROR, __VA_ARGS__)
@@ -77,10 +89,40 @@ uint64_t getAhbId(AHardwareBuffer* ahb) {
     return reinterpret_cast<uint64_t>(ahb);
 }
 
+// Entry points of liblsfg4.so (dlopen: see lsfg4_android.h). Never unloaded.
+struct Lsfg4Api {
+#ifdef LSFG_HAVE_LSFG4
+    decltype(&lsfg4_create) create = nullptr;
+    decltype(&lsfg4_submit) submit = nullptr;
+    decltype(&lsfg4_wait) wait = nullptr;
+    decltype(&lsfg4_info) info = nullptr;
+    decltype(&lsfg4_destroy) destroy = nullptr;
+    bool load() {
+        if (destroy != nullptr) return true;
+        void *lib = dlopen("liblsfg4.so", RTLD_NOW | RTLD_LOCAL);
+        if (lib == nullptr) return false;
+        create = reinterpret_cast<decltype(create)>(dlsym(lib, "lsfg4_create"));
+        submit = reinterpret_cast<decltype(submit)>(dlsym(lib, "lsfg4_submit"));
+        wait = reinterpret_cast<decltype(wait)>(dlsym(lib, "lsfg4_wait"));
+        info = reinterpret_cast<decltype(info)>(dlsym(lib, "lsfg4_info"));
+        if (create && submit && wait && info) {
+            destroy = reinterpret_cast<decltype(destroy)>(dlsym(lib, "lsfg4_destroy"));
+        }
+        return destroy != nullptr;
+    }
+#endif
+};
+
 struct State {
     using Clock = std::chrono::steady_clock;
 
     std::mutex mu;
+    // Guards the output side: swapchain, outWindow, CPU-blit bookkeeping.
+    // Deliberately NOT g.mu: the presenter can block in vkAcquireNextImageKHR
+    // for a vsync or more, and g.mu is taken by pushFrame() on the capture
+    // thread - sharing them stalled MediaProjection delivery.
+    // Lock order when both are needed: g.mu, then swapMu.
+    std::mutex swapMu;
     bool initialized = false;
     bool performanceMode = false;
     bool framegenInitOk = false;  // tracks whether LSFG_3_1::initialize succeeded
@@ -88,6 +130,9 @@ struct State {
     bool hdr = false;
     float flowScale = 1.0f;
     int32_t framegenCtxId = -1;
+    // LSFG 4 engine; when set it replaces LSFG_3_1 / LSFG_3_1P for this session.
+    Lsfg4Api lsfg4Api{};
+    Lsfg4Engine *lsfg4 = nullptr;
     int multiplier = 2;          // generationCount
 
     VulkanSession vk{};
@@ -122,13 +167,35 @@ struct State {
         std::vector<VkSemaphore> renderSems;
         uint32_t acquireCursor = 0;
         bool outOfDate = false;
+        // We asked for IDENTITY on a rotated layer, so the driver answers SUBOPTIMAL to every present.
+        // Rebuilding for that cost ~11 ms per frame on an S24 Ultra.
+        bool rotatedOnPurpose = false;
         // Set when an attempt to build the swapchain failed (e.g. the compute
         // queue family cannot present, or the surface rejects TRANSFER_DST
         // usage). Once set we stop retrying for the rest of the session and
         // use the CPU blit path exclusively. Cleared by destroySwapchain()
         // so a surface re-attach gets a fresh attempt.
         bool disabledForSession = false;
+        // Direct display only: the image acquired right after the previous present, so the wait for
+        // SurfaceFlinger to release a buffer happens in the idle gap before the next post instead of
+        // delaying it. UINT32_MAX = none.
+        uint32_t pendingIdx = UINT32_MAX;
+        VkSemaphore pendingSem = VK_NULL_HANDLE;
+        // Prefetch acquires signal this fence instead of a semaphore and the CPU waits on it in the
+        // idle gap: a submit that waits on the acquire semaphore blocked ~19 ms inside
+        // vkQueueSubmit (with the queue lock held) while SurfaceFlinger still owned the buffer.
+        VkFence acquireFence = VK_NULL_HANDLE;
+        bool pendingFenceUnsignaled = false;
     } swap;
+    // Direct display through ASurfaceControl (kOptSurfaceCtl on a SurfaceView). Guarded by swapMu.
+    SurfaceOutput surfaceOut{};
+    bool surfaceOutFailed = false;               // use the swapchain for this surface instead
+    std::vector<SurfaceOutput::Shown> shownScratch;
+    std::atomic<int64_t> surfaceCopyNs{0};       // smoothed copy into the display buffer, 0 = path off
+    std::atomic<uint64_t> surfaceSkips{0};       // frames skipped: compositor held every buffer
+    std::atomic<uint64_t> postToLatchSumNs{0}, postToLatchCount{0};
+    // Copy of a CPU-less buffer for the CPU output path.
+    AhbImage cpuStaging{};
     // ANativeWindow width/height the swapchain was built for. When the
     // overlay reshapes (rare, mostly on orientation change), we recreate.
     uint32_t swapWinW = 0;
@@ -186,6 +253,12 @@ struct State {
     // setOutputSurface(win) call, since a freshly-acquired ANativeWindow has
     // no producer yet.
     bool windowCpuProducerLocked = false;
+    // Surface busy although we never drew on it with the CPU: the capture display is still being moved
+    // off this window (rotation during a re-init). Retry for a moment instead of using the slow path
+    // for the whole session.
+    static constexpr int kSurfaceBusyTries = 10;
+    int surfaceBusyTries = 0;
+    int64_t surfaceRetryAtNs = 0;   // 0 = no retry pending
     // Last geometry successfully passed to ANativeWindow_setBuffersGeometry.
     // We guard the call so it only fires when parameters actually change —
     // calling it on every blit triggers a SurfaceTexture buffer-queue
@@ -213,7 +286,7 @@ struct State {
     };
     std::deque<PendingFrame> pending;
     std::condition_variable pendingCv;
-    bool stopRequested = false;
+    std::atomic<bool> stopRequested{false};
 
     std::thread worker;
     std::atomic<uint64_t> generatedFrames{0};
@@ -278,6 +351,112 @@ struct State {
     std::atomic<int64_t> outlierRatioMicro{4000000}; // ratio * 1e6, default 4.0
     std::atomic<int64_t> vsyncSlackNs{2'000'000};    // default 2 ms
     std::atomic<int> queueDepth{4};
+
+    // ---- optimised pipeline (see OPTIMIZATIONS.md) ---------------------------
+    // Bit mask of kOpt* flags. Set by Kotlin before initContext; the active
+    // value is latched into `opt` at init so a session never changes mode.
+    std::atomic<uint32_t> optRequested{kOptAll};
+    uint32_t opt = 0;
+
+    // Import cache: VkImage wrappers for the ImageReader's AHBs, keyed by
+    // AHardwareBuffer id. ImageReader recycles a handful of buffers, so after
+    // warm-up every frame hits. Touched by the compute thread only (and by
+    // init/shutdown when no worker runs).
+    struct ImportEntry {
+        uint64_t key = 0;
+        AhbImage img{};
+        uint64_t lastUse = 0;
+    };
+    static constexpr size_t kImportCacheCap = 10;
+    std::vector<ImportEntry> importCache;
+    uint64_t importTick = 0;
+
+    // Capture-side dedupe fallback: set when the CPU cannot lock the
+    // MediaProjection buffers (ImageReader usage excludes CPU_READ), in which
+    // case duplicates are detected on our own CPU-readable slot after the copy.
+    std::atomic<bool> captureHashLockFailed{false};
+    uint32_t lastSlotHash = 0;
+    bool lastSlotHashValid = false;
+
+    // ---- compute / present pipeline -----------------------------------------
+    // One job per processed source frame, produced by the compute thread and
+    // consumed by the presenter thread, which owns every post to the overlay.
+    struct PresentItem {
+        bool real = false;      // true: inSlot[slot]; false: outputs[outIdx]
+        int outIdx = 0;
+        int slot = 0;
+        int64_t atNs = 0;       // steady_clock ns
+        int64_t lateAfterNs = 0;  // direct display: a latch after this missed the refresh aimed at
+    };
+    struct PresentJob {
+        uint64_t seq = 0;
+        int64_t captureTsNs = 0;
+        int count = 0;
+        PresentItem items[PresentScheduler::kMaxPosts];
+        int lastGenItem = -1;   // index of the last non-real item, -1 if none
+    };
+    std::mutex pmu;
+    std::condition_variable pcv;          // presenter waits for jobs
+    std::condition_variable pdone;        // compute waits for presenter progress
+    std::deque<PresentJob> jobs;
+    uint64_t jobSeq = 0;                  // last job created (compute thread)
+    uint64_t gensDoneSeq = 0;             // jobs whose generated outputs are all posted
+    uint64_t cycleDoneSeq = 0;            // jobs completely posted
+    bool presenterStop = false;
+    std::thread presenter;
+    std::atomic<int32_t> presenterTid{0};
+    std::atomic<int32_t> computeTid{0};
+    bool pipelineMode = false;
+
+    PresentScheduler sched{};             // compute thread only
+    std::mutex vsyncMu;
+    VsyncTracker vsyncTracker{};
+    LatchPhase latchPhase{};              // guarded by vsyncMu
+    LeadControl leadControl{};            // guarded by vsyncMu
+    std::atomic<int64_t> statLeadNs{0};   // head start in use, 0 = not learned
+    std::atomic<uint64_t> statAimed{0}, statMissed{0};
+    HintSession hint{};
+
+    // Extra pacing statistics (cumulative, logged with the profile window).
+    // Newest post to the overlay and the capture timestamp of the source frame it belongs to.
+    // Read by the UI thread when the TextureView latches, to split latency into stages.
+    std::atomic<int64_t> lastPostNs{0};
+    std::atomic<int64_t> lastPostCaptureNs{0};
+
+    // ---- display timing (VK_GOOGLE_display_timing, benchmark only) -----------
+    // Every WSI present is tagged with an id; once SurfaceFlinger reports when that buffer
+    // actually reached the display we store post->display and capture->display in a ring
+    // the benchmark drains. Single writer (presenter thread, under swapMu).
+    std::atomic<bool> displayTimingEnabled{false};
+    // Set by the overlay when the picture layer is a SurfaceView (direct display).
+    std::atomic<bool> directOutput{false};
+    // Last swapchain actually created (diagnostics for the benchmark report).
+    std::atomic<uint32_t> swapImagesCreated{0}, swapImagesRequested{0}, swapMinImages{0};
+    std::atomic<uint64_t> swapExtentWH{0};
+    // Cumulative time inside blitOutputToSwapchain stages (ns) and call count.
+    std::atomic<uint64_t> blitCalls{0}, blitAcquireNs{0}, blitLockNs{0}, blitRingNs{0},
+        blitPresentNs{0}, blitPrefetchNs{0}, blitSubmitNs{0}, blitSwapLockNs{0}, blitRecordNs{0}, blitTailNs{0};
+    struct TimingPending { uint32_t id = 0; int64_t postNs = 0; int64_t capNs = 0; };
+    static constexpr size_t kTimingPending = 256;
+    TimingPending timingPending[kTimingPending]{};
+    uint32_t nextPresentId = 1;
+    struct TimingResult { int64_t postToDisplayNs = 0; int64_t captureToDisplayNs = 0; int64_t displayNs = 0; };
+    static constexpr size_t kTimingRing = 4096;
+    TimingResult timingResults[kTimingRing]{};
+    std::atomic<uint64_t> timingCount{0};
+    std::atomic<uint64_t> timingSubmitted{0};
+    // Diagnostics for "why no display timestamps": entries the query returned, ones with a zero
+    // present time, ones that matched no tagged present, the last VkResult and query count.
+    std::atomic<uint64_t> timingRaw{0}, timingZero{0}, timingNoMatch{0}, timingQueries{0};
+    std::atomic<int32_t> timingLastResult{0};
+    std::atomic<uint64_t> cacheHitsTotal{0};
+    std::atomic<uint64_t> cacheMissesTotal{0};
+    std::atomic<uint64_t> statLate{0};
+    std::atomic<uint64_t> statStaleDrops{0};
+    std::atomic<uint64_t> statThinned{0};
+    std::atomic<uint64_t> statGateWaits{0};
+    std::atomic<int64_t> statPlayoutDelayNs{0};
+    std::atomic<uint64_t> statLockShifts{0};
 };
 
 State g{};
@@ -385,7 +564,7 @@ void noteGpuShaderPassPending() {
 // Returns 0 on any failure (the caller treats 0 as "unknown" and doesn't
 // update uniqueCaptures, which is fine — worst case the metric stalls for
 // one frame).
-uint32_t captureContentHash(AHardwareBuffer *ahb) {
+uint32_t captureContentHash(AHardwareBuffer *ahb, bool *lockFailed = nullptr) {
     if (ahb == nullptr) return 0;
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(ahb, &desc);
@@ -398,19 +577,32 @@ uint32_t captureContentHash(AHardwareBuffer *ahb) {
     void *ptr = nullptr;
     if (AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
             -1, nullptr, &ptr) != 0 || ptr == nullptr) {
+        // The ImageReader is created with GPU-only usage flags, so many gralloc
+        // implementations refuse a CPU lock on its buffers. Tell the caller so
+        // it can hash our own CPU-readable copy instead of silently losing
+        // duplicate-frame detection (which is what keeps 120 Hz captures of a
+        // 60 fps game from being interpolated against themselves).
+        if (lockFailed != nullptr) *lockFailed = true;
         return 0;
     }
     const uint32_t stride = desc.stride * 4u;  // 4 bytes per RGBA8 pixel
     const auto *bytes = static_cast<const uint8_t *>(ptr);
-    constexpr uint32_t kGrid = 8;  // 8×8 = 64 samples
+    // 32x48 = 1536 samples. The original 8x8 grid (64 samples) misses small
+    // animations on a static background (a character idling, a cursor) and
+    // would classify those frames as duplicates, dropping real content. The
+    // capture is a deterministic composite, so two captures of the same game
+    // frame are bit-identical and any larger grid only gets closer to exact.
+    constexpr uint32_t kGridX = 32;
+    constexpr uint32_t kGridY = 48;
     uint32_t hash = 0x811c9dc5u;   // FNV-1a offset basis
-    for (uint32_t gy = 0; gy < kGrid; ++gy) {
-        const uint32_t y = std::min<uint32_t>((gy * desc.height) / kGrid,
+    for (uint32_t gy = 0; gy < kGridY; ++gy) {
+        const uint32_t y = std::min<uint32_t>((gy * desc.height) / kGridY,
                                               desc.height > 0 ? desc.height - 1 : 0);
-        for (uint32_t gx = 0; gx < kGrid; ++gx) {
-            const uint32_t x = std::min<uint32_t>((gx * desc.width) / kGrid,
+        const uint8_t *row = bytes + y * stride;
+        for (uint32_t gx = 0; gx < kGridX; ++gx) {
+            const uint32_t x = std::min<uint32_t>((gx * desc.width) / kGridX,
                                                   desc.width > 0 ? desc.width - 1 : 0);
-            const uint8_t *p = bytes + y * stride + x * 4u;
+            const uint8_t *p = row + x * 4u;
             // Rec.709 luma, quantized by >>2 to drop the 2 noisiest bits.
             const uint32_t luma = ((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 10);
             hash = (hash ^ luma) * 0x01000193u;  // FNV-1a prime
@@ -523,9 +715,44 @@ void recordOverlayPost() {
     const uint64_t nowNs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             State::Clock::now().time_since_epoch()).count());
+    g.lastPostNs.store(static_cast<int64_t>(nowNs), std::memory_order_release);
     const uint64_t slot = g.postRingHead.fetch_add(1, std::memory_order_relaxed)
                           % State::kPostRingSize;
     g.postRingTimestamps[slot].store(nowNs, std::memory_order_relaxed);
+}
+
+// Collect the presents SurfaceFlinger has finished with (VK_GOOGLE_display_timing) and turn
+// them into post->display / capture->display samples. Called by the presenter right after a
+// present, with swapMu held. Entries the compositor has not completed yet stay queued inside
+// the loader and are returned by a later call.
+void pollDisplayTiming() {
+    if (g.vk.pfnGetPastPresentationTimingGOOGLE == nullptr ||
+        g.swap.swapchain == VK_NULL_HANDLE) {
+        return;
+    }
+    VkPastPresentationTimingGOOGLE buf[32];
+    uint32_t n = 32;
+    const VkResult r = g.vk.pfnGetPastPresentationTimingGOOGLE(
+        g.vk.device, g.swap.swapchain, &n, buf);
+    g.timingQueries.fetch_add(1, std::memory_order_relaxed);
+    g.timingLastResult.store(static_cast<int32_t>(r), std::memory_order_relaxed);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return;
+    g.timingRaw.fetch_add(n, std::memory_order_relaxed);
+    for (uint32_t i = 0; i < n; ++i) {
+        const VkPastPresentationTimingGOOGLE &t = buf[i];
+        State::TimingPending &p = g.timingPending[t.presentID % State::kTimingPending];
+        if (t.actualPresentTime == 0) { g.timingZero.fetch_add(1, std::memory_order_relaxed); continue; }
+        if (p.id != t.presentID) { g.timingNoMatch.fetch_add(1, std::memory_order_relaxed); continue; }
+        const int64_t display = static_cast<int64_t>(t.actualPresentTime);
+        if (p.postNs <= 0 || display < p.postNs) { p.id = 0; continue; }
+        const uint64_t c = g.timingCount.load(std::memory_order_relaxed);
+        State::TimingResult &res = g.timingResults[c % State::kTimingRing];
+        res.postToDisplayNs = display - p.postNs;
+        res.captureToDisplayNs = (p.capNs > 0 && display > p.capNs) ? display - p.capNs : -1;
+        res.displayNs = display;
+        g.timingCount.store(c + 1, std::memory_order_release);
+        p.id = 0;
+    }
 }
 
 // ---- Vulkan swapchain helpers ------------------------------------------------
@@ -566,7 +793,15 @@ void destroySwapchain() {
     g.swap.images.clear();
     g.swap.acquireCursor = 0;
     g.swap.outOfDate = false;
+    g.swap.rotatedOnPurpose = false;
     g.swap.disabledForSession = false;
+    g.swap.pendingIdx = UINT32_MAX;
+    g.swap.pendingSem = VK_NULL_HANDLE;
+    g.swap.pendingFenceUnsignaled = false;
+    if (g.swap.acquireFence != VK_NULL_HANDLE && g.vk.fn.vkDestroyFence != nullptr) {
+        g.vk.fn.vkDestroyFence(g.vk.device, g.swap.acquireFence, nullptr);
+    }
+    g.swap.acquireFence = VK_NULL_HANDLE;
 
     if (g.swap.swapchain != VK_NULL_HANDLE && g.vk.fn.vkDestroySwapchainKHR != nullptr) {
         g.vk.fn.vkDestroySwapchainKHR(g.vk.device, g.swap.swapchain, nullptr);
@@ -632,12 +867,20 @@ bool createSwapchain() {
     const VkResult sres = pfnCreateSurface(g.vk.instance, &sci, nullptr, &g.swap.surface);
     if (sres != VK_SUCCESS) {
         // VK_ERROR_NATIVE_WINDOW_IN_USE_KHR means the ANativeWindow is locked
-        // to a CPU producer (or another consumer). The state is sticky — no
-        // amount of retrying on the same window will recover. Pin the taint
+        // to another producer. If it is our own CPU path the state is sticky; if it is
+        // the capture display it clears within moments, hence the retries. After those, pin the taint
         // so subsequent createSwapchain calls bail at the early gate above
         // instead of repeating the same failed driver call (which on some
         // Mali / Adreno revisions can leave the instance in a tainted state
         // and induce a DEVICE_LOST on framegen's separate device).
+        g.swap.surface = VK_NULL_HANDLE;
+        if (sres == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR && g.surfaceBusyTries < State::kSurfaceBusyTries) {
+            ++g.surfaceBusyTries;
+            g.surfaceRetryAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                State::Clock::now().time_since_epoch()).count() + 200'000'000;
+            LOGW("vkCreateAndroidSurfaceKHR: window busy, retry %d of %d", g.surfaceBusyTries, State::kSurfaceBusyTries);
+            return false;
+        }
         if (sres == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
             g.windowCpuProducerLocked = true;
             LOGW("vkCreateAndroidSurfaceKHR: window in use by CPU producer (rc=%d) — WSI disabled for this surface; using CPU blit",
@@ -649,6 +892,7 @@ bool createSwapchain() {
         return false;
     }
     LOGI("createSwapchain: surface=%p", static_cast<void *>(g.swap.surface));
+    g.surfaceBusyTries = 0;
 
     // Can our compute queue actually present on this surface?
     VkBool32 canPresent = VK_FALSE;
@@ -700,6 +944,11 @@ bool createSwapchain() {
 
     // Image count: 3 gives a comfortable buffer under FIFO (acquire can run
     // ahead by one while SurfaceFlinger holds the currently-displayed image).
+    // Same count for both picture layers (min+1, the original behaviour). Earlier experiments with
+    // min+0 / min+3 / MAILBOX on the SurfaceView path were all measured while the display-timing
+    // probe was running, which turned out to stall the presenter, so they proved nothing about
+    // image counts and were reverted.
+    const bool direct = g.directOutput.load(std::memory_order_relaxed);
     uint32_t imageCount = caps.minImageCount + 1;
     if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount) {
         imageCount = caps.maxImageCount;
@@ -714,6 +963,29 @@ bool createSwapchain() {
         extent.height = g.outHeight > 0 ? g.outHeight : 1080;
     }
 
+    // Pre-rotation. A TextureView surface reports an identity transform, but a SurfaceView
+    // layer on a rotated display (e.g. landscape on a portrait-native panel) reports
+    // ROTATE_90/270 and a pre-rotated extent. Our blit (vkCmdBlitImage) cannot rotate, so
+    // honouring that transform would show the frame rotated and squashed. Ask for IDENTITY
+    // instead and let SurfaceFlinger rotate the finished buffer, exactly as it does for any
+    // CPU-drawn surface. The extent must then be the upright (window) size.
+    VkSurfaceTransformFlagBitsKHR preTransform = caps.currentTransform;
+    if (preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
+        (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0) {
+        const VkExtent2D reported = extent;
+        if (g.outWidth > 0 && g.outHeight > 0) {
+            extent.width = g.outWidth;
+            extent.height = g.outHeight;
+        } else if ((preTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
+                                    VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) != 0) {
+            extent.width = reported.height;
+            extent.height = reported.width;
+        }
+        LOGI("createSwapchain: surface transform=0x%x (reported extent %ux%u) -> IDENTITY, extent %ux%u",
+             (unsigned)preTransform, reported.width, reported.height, extent.width, extent.height);
+        preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    }
+
     // TRANSFER_DST is mandatory for vkCmdBlitImage into the swapchain images.
     // Some drivers require explicit opt-in via capabilities.supportedUsageFlags.
     if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
@@ -722,7 +994,7 @@ bool createSwapchain() {
         return false;
     }
 
-    const VkSwapchainCreateInfoKHR sci2{
+    VkSwapchainCreateInfoKHR sci2{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .surface = g.swap.surface,
         .minImageCount = imageCount,
@@ -732,7 +1004,7 @@ bool createSwapchain() {
         .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .preTransform = caps.currentTransform,
+        .preTransform = preTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         .presentMode = presentMode,
         .clipped = VK_TRUE,
@@ -744,8 +1016,8 @@ bool createSwapchain() {
         destroySwapchain();
         return false;
     }
-    if (g.vk.fn.vkCreateSwapchainKHR(g.vk.device, &sci2, nullptr,
-            &g.swap.swapchain) != VK_SUCCESS) {
+    VkResult scr = g.vk.fn.vkCreateSwapchainKHR(g.vk.device, &sci2, nullptr, &g.swap.swapchain);
+    if (scr != VK_SUCCESS) {
         LOGW("vkCreateSwapchainKHR failed");
         destroySwapchain();
         return false;
@@ -782,12 +1054,26 @@ bool createSwapchain() {
         }
     }
 
+    {
+        const VkFenceCreateInfo fi{ .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (g.vk.fn.vkCreateFence(g.vk.device, &fi, nullptr, &g.swap.acquireFence) != VK_SUCCESS) {
+            LOGW("vkCreateFence(acquire) failed - prefetch disabled");
+            g.swap.acquireFence = VK_NULL_HANDLE;
+        }
+    }
+
     g.swap.extent = extent;
     g.swap.format = chosen.format;
     g.swap.acquireCursor = 0;
     g.swap.outOfDate = false;
-    LOGI("Swapchain ready: %ux%u fmt=%d images=%u mode=FIFO",
-         extent.width, extent.height, (int)chosen.format, realCount);
+    g.swapImagesCreated.store(realCount, std::memory_order_relaxed);
+    g.swapImagesRequested.store(imageCount, std::memory_order_relaxed);
+    g.swapMinImages.store(caps.minImageCount, std::memory_order_relaxed);
+    g.swapExtentWH.store((static_cast<uint64_t>(extent.width) << 32) | extent.height, std::memory_order_relaxed);
+    LOGI("Swapchain ready: %ux%u fmt=%d images=%u (requested %u, min %u) direct=%d mode=FIFO",
+         extent.width, extent.height, (int)chosen.format, realCount, imageCount,
+         caps.minImageCount, (int)direct);
+    g.swap.rotatedOnPurpose = preTransform != caps.currentTransform;
     return true;
 }
 
@@ -795,7 +1081,7 @@ bool createSwapchain() {
 // Returns true on success. On VK_ERROR_OUT_OF_DATE_KHR or _SUBOPTIMAL_KHR the
 // swapchain is marked dirty; the caller's next blit will recreate it.
 bool blitOutputToSwapchain(const AhbImage &src) {
-    // Note: Called with g.mu held from blitOutputToWindow.
+    // Note: called with g.swapMu held from blitOutputToWindowLocked.
     if (g.swap.swapchain == VK_NULL_HANDLE) return false;
     if (src.image == VK_NULL_HANDLE) return false;
     if (g.swap.outOfDate) {
@@ -804,36 +1090,73 @@ bool blitOutputToSwapchain(const AhbImage &src) {
 
     if (g.swap.acquireSems.empty()) return false;
 
-    // Pick an acquire semaphore from the round-robin pool. Using a single
-    // semaphore risks "semaphore already has a pending wait" on fast backs.
-    VkSemaphore acquireSem = g.swap.acquireSems[g.swap.acquireCursor];
-    g.swap.acquireCursor = (g.swap.acquireCursor + 1) % g.swap.acquireSems.size();
-
+    auto nowNs = [] {
+#if LSFG_TEST_TOOLS
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            State::Clock::now().time_since_epoch()).count();
+#else
+        return static_cast<int64_t>(0);   // share build: no per-stage timing
+#endif
+    };
+    g.blitCalls.fetch_add(1, std::memory_order_relaxed);
+    VkSemaphore acquireSem = VK_NULL_HANDLE;
     uint32_t imageIdx = 0;
-    const VkResult ar = g.vk.fn.vkAcquireNextImageKHR(g.vk.device, g.swap.swapchain,
-        500ULL * 1'000'000ULL,  // 500 ms: generous — SurfaceFlinger normally returns in <16ms
-        acquireSem, VK_NULL_HANDLE, &imageIdx);
-    if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
-        g.swap.outOfDate = true;
-        return false;
-    }
-    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
-        LOGW("vkAcquireNextImageKHR returned %d", (int)ar);
-        return false;
+    const int64_t tAcq0 = nowNs();
+    if (g.swap.pendingIdx != UINT32_MAX) {
+        // Prefetched after the previous present (direct display): already waited for.
+        imageIdx = g.swap.pendingIdx;
+        acquireSem = g.swap.pendingSem;   // null for a fence-waited prefetch: nothing to wait on
+        g.swap.pendingIdx = UINT32_MAX;
+        g.swap.pendingSem = VK_NULL_HANDLE;
+        if (g.swap.pendingFenceUnsignaled && g.swap.acquireFence != VK_NULL_HANDLE) {
+            // The prefetch wait timed out earlier: finish it now, before touching the image.
+            g.vk.fn.vkWaitForFences(g.vk.device, 1, &g.swap.acquireFence, VK_TRUE, 100ULL * 1'000'000ULL);
+            g.vk.fn.vkResetFences(g.vk.device, 1, &g.swap.acquireFence);
+            g.swap.pendingFenceUnsignaled = false;
+        }
+    } else {
+        // Pick an acquire semaphore from the round-robin pool. Using a single
+        // semaphore risks "semaphore already has a pending wait" on fast backs.
+        acquireSem = g.swap.acquireSems[g.swap.acquireCursor];
+        g.swap.acquireCursor = (g.swap.acquireCursor + 1) % g.swap.acquireSems.size();
+
+        const VkResult ar = g.vk.fn.vkAcquireNextImageKHR(g.vk.device, g.swap.swapchain,
+            100ULL * 1'000'000ULL,  // 100 ms: SurfaceFlinger normally returns in <16 ms; a longer
+                                    // wait only delays teardown (setOutputSurface needs swapMu)
+            acquireSem, VK_NULL_HANDLE, &imageIdx);
+        if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+            g.swap.outOfDate = true;
+            return false;
+        }
+        if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
+            LOGW("vkAcquireNextImageKHR returned %d", (int)ar);
+            return false;
+        }
     }
 
+    g.blitAcquireNs.fetch_add(nowNs() - tAcq0, std::memory_order_relaxed);
     if (imageIdx >= g.swap.images.size()) {
         LOGW("vkAcquireNextImageKHR returned OOB index %u (size %zu)", imageIdx, g.swap.images.size());
         return false;
     }
 
+    // Everything from here to the present touches the command pool, ring and
+    // queue, which the compute thread's capture copy also uses. Released again right after the
+    // present (before the image prefetch): holding it through a multi-ms acquire would stall the
+    // compute thread's copy.
+    const int64_t tLock0 = nowNs();
+    std::unique_lock<std::mutex> queueLock(g.vk.queueMu);
+    g.blitLockNs.fetch_add(nowNs() - tLock0, std::memory_order_relaxed);
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    const int64_t tRing0 = nowNs();
     if (!acquireCommandRing(g.vk, cb, fence)) return false;
+    g.blitRingNs.fetch_add(nowNs() - tRing0, std::memory_order_relaxed);
     const VkCommandBufferBeginInfo bi{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
+    const int64_t tRec0 = nowNs();
     g.vk.fn.vkBeginCommandBuffer(cb, &bi);
 
     // Source: AHB-backed image owned by framegen's device between uses.
@@ -843,7 +1166,9 @@ bool blitOutputToSwapchain(const AhbImage &src) {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = 0,
         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        // Every writer leaves GENERAL. UNDEFINED would allow the driver to drop the contents,
+        // which only went unnoticed because these buffers used to be uncompressed.
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         .srcQueueFamilyIndex = foreign,
         .dstQueueFamilyIndex = g.vk.computeFamilyIdx,
@@ -937,12 +1262,13 @@ bool blitOutputToSwapchain(const AhbImage &src) {
         0, 0, nullptr, 0, nullptr, 2, post);
 
     g.vk.fn.vkEndCommandBuffer(cb);
+    g.blitRecordNs.fetch_add(nowNs() - tRec0, std::memory_order_relaxed);
 
     VkSemaphore renderSem = g.swap.renderSems[imageIdx];
     const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     const VkSubmitInfo si{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .waitSemaphoreCount = 1,
+        .waitSemaphoreCount = acquireSem != VK_NULL_HANDLE ? 1u : 0u,
         .pWaitSemaphores = &acquireSem,
         .pWaitDstStageMask = &waitStage,
         .commandBufferCount = 1,
@@ -950,7 +1276,10 @@ bool blitOutputToSwapchain(const AhbImage &src) {
         .signalSemaphoreCount = 1,
         .pSignalSemaphores = &renderSem,
     };
-    if (g.vk.fn.vkQueueSubmit(g.vk.computeQueue, 1, &si, fence) != VK_SUCCESS) {
+    const int64_t tSub0 = nowNs();
+    const VkResult subRes = g.vk.fn.vkQueueSubmit(g.vk.computeQueue, 1, &si, fence);
+    g.blitSubmitNs.fetch_add(nowNs() - tSub0, std::memory_order_relaxed);
+    if (subRes != VK_SUCCESS) {
         LOGW("vkQueueSubmit(swapchain blit) failed");
         return false;
     }
@@ -963,25 +1292,164 @@ bool blitOutputToSwapchain(const AhbImage &src) {
         }
     }
 
+    // Benchmark only: tag the present so SurfaceFlinger's display timestamp can be matched to it.
+    const bool timingOn = g.vk.pfnGetPastPresentationTimingGOOGLE != nullptr &&
+                          g.displayTimingEnabled.load(std::memory_order_relaxed);
+    const uint32_t presentId = timingOn ? g.nextPresentId++ : 0;
+    const VkPresentTimeGOOGLE presentTime{
+        .presentID = presentId,
+        .desiredPresentTime = 0,
+    };
+    const VkPresentTimesInfoGOOGLE timesInfo{
+        .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
+        .pNext = nullptr,
+        .swapchainCount = 1,
+        .pTimes = &presentTime,
+    };
     const VkPresentInfoKHR pi{
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .pNext = timingOn ? &timesInfo : nullptr,
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &renderSem,
         .swapchainCount = 1,
         .pSwapchains = &g.swap.swapchain,
         .pImageIndices = &imageIdx,
     };
+    const int64_t tPres0 = nowNs();
     const VkResult pr = g.vk.fn.vkQueuePresentKHR(g.vk.computeQueue, &pi);
-    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+    g.blitPresentNs.fetch_add(nowNs() - tPres0, std::memory_order_relaxed);
+    queueLock.unlock();
+    bool posted = false;
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR || (pr == VK_SUBOPTIMAL_KHR && !g.swap.rotatedOnPurpose)) {
         // Note for next pass — don't fall back this frame (we already posted).
         g.swap.outOfDate = true;
         recordOverlayPost();
+        posted = true;
     } else if (pr != VK_SUCCESS) {
         LOGW("vkQueuePresentKHR returned %d", (int)pr);
     } else {
         recordOverlayPost();
+        posted = true;
+    }
+    if (timingOn) {
+        if (posted) {
+            State::TimingPending &p = g.timingPending[presentId % State::kTimingPending];
+            p.id = presentId;
+            p.postNs = g.lastPostNs.load(std::memory_order_acquire);
+            p.capNs = g.lastPostCaptureNs.load(std::memory_order_acquire);
+            g.timingSubmitted.fetch_add(1, std::memory_order_relaxed);
+        }
+        pollDisplayTiming();
+    }
+    // Direct display: take the next image now, while the presenter is idle, so the compositor's
+    // buffer release is waited out here and not in front of the next post (benchmark: ~10 ms per
+    // post on the SurfaceView path). A timeout just means the next call acquires normally.
+    // Disabled (kDirectPrefetch): it was built on the wrong diagnosis, see the swapchain comment.
+    constexpr bool kDirectPrefetch = false;
+    if (kDirectPrefetch && posted && g.directOutput.load(std::memory_order_relaxed) &&
+        !g.swap.outOfDate && g.swap.acquireFence != VK_NULL_HANDLE) {
+        uint32_t nextIdx = 0;
+        const int64_t tPre0 = nowNs();
+        // Fence instead of semaphore: the CPU waits here for the compositor to release the buffer,
+        // with no lock held, so the next submit has nothing left to block on.
+        const VkResult nr = g.vk.fn.vkAcquireNextImageKHR(g.vk.device, g.swap.swapchain,
+            40ULL * 1'000'000ULL, VK_NULL_HANDLE, g.swap.acquireFence, &nextIdx);
+        if ((nr == VK_SUCCESS || nr == VK_SUBOPTIMAL_KHR) && nextIdx < g.swap.images.size()) {
+            const VkResult wr = g.vk.fn.vkWaitForFences(g.vk.device, 1, &g.swap.acquireFence,
+                VK_TRUE, 60ULL * 1'000'000ULL);
+            if (wr == VK_SUCCESS) {
+                g.vk.fn.vkResetFences(g.vk.device, 1, &g.swap.acquireFence);
+                g.swap.pendingFenceUnsignaled = false;
+            } else {
+                g.swap.pendingFenceUnsignaled = true;
+            }
+            g.swap.pendingIdx = nextIdx;
+            g.swap.pendingSem = VK_NULL_HANDLE;
+        } else if (nr == VK_ERROR_OUT_OF_DATE_KHR) {
+            g.swap.outOfDate = true;
+        }
+        g.blitPrefetchNs.fetch_add(nowNs() - tPre0, std::memory_order_relaxed);
     }
     return true;
+}
+
+// ---- AHB import cache --------------------------------------------------------
+//
+// The original loop wrapped every MediaProjection frame in a brand new VkImage
+// + dedicated VkDeviceMemory (vkGetAndroidHardwareBufferPropertiesANDROID,
+// vkCreateImage, vkAllocateMemory-with-import, vkBindImageMemory) and tore it
+// down again right after the copy. ImageReader cycles through a small fixed pool
+// of buffers, so the same handful of AHBs come back forever; wrapping each one
+// once and reusing the wrapper removes ~4 driver calls with kernel-side
+// import/map work from every frame. Imported images are only ever *read* by the
+// copy, always acquired from VK_QUEUE_FAMILY_EXTERNAL with oldLayout UNDEFINED,
+// which is exactly what the per-frame path already did.
+struct ImportedRef {
+    AhbImage *img = nullptr;
+    AhbImage local{};      // used when the cache is disabled
+    bool owned = false;
+};
+
+void flushImportCache() {
+    for (auto &e : g.importCache) {
+        AHardwareBuffer *ahb = e.img.ahb;
+        destroyAhbImage(g.vk, e.img);
+        if (ahb != nullptr) AHardwareBuffer_release(ahb);  // reference taken at insert
+    }
+    g.importCache.clear();
+}
+
+bool acquireImported(AHardwareBuffer *ahb, ImportedRef &out) {
+    out = ImportedRef{};
+    if ((g.opt & kOptImportCache) == 0) {
+        if (importAhbImage(g.vk, ahb, out.local) != kOk) return false;
+        out.img = &out.local;
+        out.owned = true;
+        return true;
+    }
+    AHardwareBuffer_Desc d{};
+    AHardwareBuffer_describe(ahb, &d);
+    const uint64_t key = getAhbId(ahb);
+    for (size_t i = 0; i < g.importCache.size(); ++i) {
+        auto &e = g.importCache[i];
+        if (e.key != key) continue;
+        if (e.img.extent.width == d.width && e.img.extent.height == d.height) {
+            e.lastUse = ++g.importTick;
+            g.cacheHits.fetch_add(1, std::memory_order_relaxed);
+            g.cacheHitsTotal.fetch_add(1, std::memory_order_relaxed);
+            out.img = &e.img;
+            return true;
+        }
+        // Same id but different geometry (should not happen): rebuild.
+        AHardwareBuffer *old = e.img.ahb;
+        destroyAhbImage(g.vk, e.img);
+        if (old != nullptr) AHardwareBuffer_release(old);
+        g.importCache.erase(g.importCache.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+    }
+    g.cacheMisses.fetch_add(1, std::memory_order_relaxed);
+    g.cacheMissesTotal.fetch_add(1, std::memory_order_relaxed);
+    AhbImage fresh{};
+    if (importAhbImage(g.vk, ahb, fresh) != kOk) return false;
+    AHardwareBuffer_acquire(ahb);  // the cache owns a reference for as long as the wrapper lives
+    if (g.importCache.size() >= State::kImportCacheCap) {
+        size_t lru = 0;
+        for (size_t i = 1; i < g.importCache.size(); ++i) {
+            if (g.importCache[i].lastUse < g.importCache[lru].lastUse) lru = i;
+        }
+        AHardwareBuffer *old = g.importCache[lru].img.ahb;
+        destroyAhbImage(g.vk, g.importCache[lru].img);
+        if (old != nullptr) AHardwareBuffer_release(old);
+        g.importCache.erase(g.importCache.begin() + static_cast<std::ptrdiff_t>(lru));
+    }
+    g.importCache.push_back(State::ImportEntry{key, fresh, ++g.importTick});
+    out.img = &g.importCache.back().img;
+    return true;
+}
+
+void releaseImported(ImportedRef &ref) {
+    if (ref.owned) destroyAhbImage(g.vk, ref.local);
+    ref = ImportedRef{};
 }
 
 // Transition a freshly-created AHB-backed inSlot image UNDEFINED→GENERAL
@@ -1042,16 +1510,9 @@ void initInSlotImageLayout(VkImage image) {
 // on Adreno the per-frame vkAllocateCommandBuffers/vkFreeCommandBuffers
 // pair runs in single-digit microseconds, while vkResetCommandBuffer +
 // vkWaitForFences (the ring path) was measurably slower in field testing.
-bool copyAhbImage(const AhbImage &src, const AhbImage &dst) {
-    VkCommandBufferAllocateInfo cbai{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = g.vk.commandPool,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1,
-    };
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    if (g.vk.fn.vkAllocateCommandBuffers(g.vk.device, &cbai, &cb) != VK_SUCCESS) return false;
-
+// Records the capture->slot copy (acquire both images from EXTERNAL, copy,
+// release back, flush to host) into `cb`, which must be unrecorded.
+void recordCopyCommands(VkCommandBuffer cb, const AhbImage &src, const AhbImage &dst) {
     const VkCommandBufferBeginInfo bi{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -1153,7 +1614,65 @@ bool copyAhbImage(const AhbImage &src, const AhbImage &dst) {
         0, 1, &hostFlush, 0, nullptr, 0, nullptr);
 
     g.vk.fn.vkEndCommandBuffer(cb);
+}
 
+// Copy `src` into `dst` on the compute queue and wait for completion.
+//
+// Original behaviour (kept when kOptImportCache is off): allocate + free a
+// command buffer every call and vkQueueWaitIdle - which waits for EVERYTHING on
+// the queue, including presenter work that is itself blocked on the display.
+//
+// Optimised: a persistent command buffer + fence, wait for this submission
+// only, and do the wait outside the queue lock so the presenter can keep
+// posting while the copy is in flight.
+bool copyAhbImage(const AhbImage &src, const AhbImage &dst) {
+    if ((g.opt & kOptImportCache) != 0 && g.vk.copyCb != VK_NULL_HANDLE &&
+            g.vk.copyFence != VK_NULL_HANDLE) {
+        VkFence fence = g.vk.copyFence;
+        {
+            std::lock_guard<std::mutex> ql(g.vk.queueMu);
+            if (g.vk.copyFenceArmed) {
+                // A previous copy never got reaped (error path): drain it.
+                g.vk.fn.vkWaitForFences(g.vk.device, 1, &fence, VK_TRUE, 500ULL * 1'000'000ULL);
+                g.vk.fn.vkResetFences(g.vk.device, 1, &fence);
+                g.vk.copyFenceArmed = false;
+            }
+            g.vk.fn.vkResetCommandBuffer(g.vk.copyCb, 0);
+            recordCopyCommands(g.vk.copyCb, src, dst);
+            const VkSubmitInfo si{
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &g.vk.copyCb,
+            };
+            const VkResult qsr = g.vk.fn.vkQueueSubmit(g.vk.computeQueue, 1, &si, fence);
+            if (qsr != VK_SUCCESS) {
+                LOGE("copyAhbImage vkQueueSubmit failed: %d dst=%ux%u", (int)qsr,
+                     dst.extent.width, dst.extent.height);
+                return false;
+            }
+            g.vk.copyFenceArmed = true;
+        }
+        const VkResult wr = g.vk.fn.vkWaitForFences(g.vk.device, 1, &fence, VK_TRUE,
+                                                    500ULL * 1'000'000ULL);
+        if (wr != VK_SUCCESS) {
+            LOGW("copyAhbImage: fence wait returned %d", (int)wr);
+            return false;  // fence stays armed; drained on the next call
+        }
+        g.vk.fn.vkResetFences(g.vk.device, 1, &fence);
+        g.vk.copyFenceArmed = false;
+        return true;
+    }
+
+    std::lock_guard<std::mutex> ql(g.vk.queueMu);
+    VkCommandBufferAllocateInfo cbai{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = g.vk.commandPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (g.vk.fn.vkAllocateCommandBuffers(g.vk.device, &cbai, &cb) != VK_SUCCESS) return false;
+    recordCopyCommands(cb, src, dst);
     const VkSubmitInfo si{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
@@ -1171,8 +1690,11 @@ bool copyAhbImage(const AhbImage &src, const AhbImage &dst) {
     return true;
 }
 
-bool blitAhbImageGpu(const AhbImage &src, const AhbImage &dst) {
+// `srcLayout`: GENERAL for our own frames; UNDEFINED for a fresh import that never had a layout.
+bool blitAhbImageGpu(const AhbImage &src, const AhbImage &dst,
+                     VkImageLayout srcLayout = VK_IMAGE_LAYOUT_UNDEFINED) {
     if (src.image == VK_NULL_HANDLE || dst.image == VK_NULL_HANDLE) return false;
+    std::lock_guard<std::mutex> ql(g.vk.queueMu);
     VkCommandBufferAllocateInfo cbai{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = g.vk.commandPool,
@@ -1193,7 +1715,7 @@ bool blitAhbImageGpu(const AhbImage &src, const AhbImage &dst) {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = 0,
         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .oldLayout = srcLayout,
         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         .srcQueueFamilyIndex = foreign,
         .dstQueueFamilyIndex = g.vk.computeFamilyIdx,
@@ -1302,7 +1824,12 @@ bool processRealFrameIntoSlot(const AhbImage &src, const AhbImage &dst) {
         .sharpness = g.gpuSharpness,
         .strength = g.gpuStrength,
     };
-    if (g.gpuPost.process(g.vk, src, dst, gpuCfg)) {
+    bool gpuPreOk = false;
+    {
+        std::lock_guard<std::mutex> ql(g.vk.queueMu);
+        gpuPreOk = g.gpuPost.process(g.vk, src, dst, gpuCfg);
+    }
+    if (gpuPreOk) {
         return true;
     }
     LOGW("GPU pre-LSFG processing failed; falling back to Vulkan linear blit");
@@ -1444,6 +1971,77 @@ bool initFramegen(const char *cacheDir) {
     }
 }
 
+// Tries to start the LSFG 4 engine on the session's buffers. Any failure leaves g.lsfg4 null and
+// the caller continues with LSFG 3.1.
+bool createLsfg4(const char *cacheDir, float userFlow) {
+#ifdef LSFG_HAVE_LSFG4
+    if ((g.opt & kOptLsfg4) == 0 || !g.pipelineMode) return false;
+    if (g.outputs.empty() || g.outputs.size() > 3 || g.hdr) {
+        LOGW("LSFG 4 supports x2..x4 SDR only; using LSFG 3.1");
+        return false;
+    }
+    const auto pack = load_lsfg4_pack(cacheDir ? cacheDir : "");
+    if (pack.empty()) {
+        LOGW("LSFG 4 shaders not extracted (needs the Lossless Scaling 3.3 DLL); using LSFG 3.1");
+        return false;
+    }
+    if (!g.lsfg4Api.load()) {
+        LOGW("liblsfg4.so not loadable: %s; using LSFG 3.1", dlerror());
+        return false;
+    }
+    AHardwareBuffer *outs[3] = {};
+    for (size_t i = 0; i < g.outputs.size(); ++i) outs[i] = g.outputs[i].ahb;
+    char err[256] = {};
+    const auto t0 = State::Clock::now();
+    g.lsfg4 = g.lsfg4Api.create(pack.data(), pack.size(), g.inSlot[0].ahb, g.inSlot[1].ahb, outs,
+                                static_cast<uint32_t>(g.outputs.size()), g.inSlot[0].extent.width,
+                                g.inSlot[0].extent.height, userFlow, 1, err, sizeof(err));
+    if (g.lsfg4 == nullptr) {
+        LOGE("LSFG 4 engine failed to start: %s; using LSFG 3.1", err);
+        return false;
+    }
+    LOGW("LSFG 4 engine ready in %lld ms (%s)",
+         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+             State::Clock::now() - t0).count()), g.lsfg4Api.info(g.lsfg4));
+    return true;
+#else
+    (void)cacheDir; (void)userFlow;
+    return false;
+#endif
+}
+
+// Submit / wait on whichever engine this session uses. Throws like LSFG_3_1 does; the message
+// carries "DEVICE_LOST" so the caller's auto-disable path applies.
+void engineSubmit(int newSlot) {
+#ifdef LSFG_HAVE_LSFG4
+    if (g.lsfg4 != nullptr) {
+        const int rc = g.lsfg4Api.submit(g.lsfg4, newSlot);
+        if (rc != 0) throw std::runtime_error("LSFG 4 submit VkResult " + std::to_string(rc) + " (treated as DEVICE_LOST)");
+        return;
+    }
+#endif
+    (void)newSlot;
+    std::vector<int> outSems;
+    if (g.performanceMode) LSFG_3_1P::presentContext(g.framegenCtxId, -1, outSems);
+    else                   LSFG_3_1::presentContext(g.framegenCtxId, -1, outSems);
+}
+
+bool engineWait() {
+#ifdef LSFG_HAVE_LSFG4
+    if (g.lsfg4 != nullptr) {
+        const int rc = g.lsfg4Api.wait(g.lsfg4);
+        if (rc != 0) {
+            LOGE("LSFG 4 wait VkResult %d - auto-disabling framegen for this session", rc);
+            g.framegenAutoDisabled.store(true, std::memory_order_relaxed);
+        }
+        return rc == 0;
+    }
+#endif
+    if (g.performanceMode) LSFG_3_1P::waitIdle();
+    else                   LSFG_3_1::waitIdle();
+    return true;
+}
+
 bool createFramegenContext() {
     // Pass AHardwareBuffer pointers to framegen's Android variant. Framegen
     // imports them in its own VkDevice and shares pixel storage with us via
@@ -1493,7 +2091,129 @@ bool createFramegenContext() {
 //
 // GPU post-process (when enabled) runs into g.gpuPostImage via a compute
 // shader first, then THAT AHB goes through either path above.
+void blitOutputToWindowLocked(const AhbImage &out, bool allowGpuPost);
+
 void blitOutputToWindow(const AhbImage &out, bool allowGpuPost = true) {
+    // swapMu protects outWindow / swapchain against setOutputSurface() racing in
+    // from the UI thread (the original read g.outWindow with no lock at all).
+#if LSFG_TEST_TOOLS
+    const int64_t tSw0 = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        State::Clock::now().time_since_epoch()).count();
+#endif
+    std::lock_guard<std::mutex> swapLock(g.swapMu);
+#if LSFG_TEST_TOOLS
+    g.blitSwapLockNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        State::Clock::now().time_since_epoch()).count() - tSw0, std::memory_order_relaxed);
+#endif
+    blitOutputToWindowLocked(out, allowGpuPost);
+}
+
+inline int64_t toNs(State::Clock::time_point tp);
+
+// ---- Direct display through ASurfaceControl ---------------------------------
+
+bool surfaceOutWanted() {   // swapMu held
+    return (g.opt & kOptSurfaceCtl) != 0 && g.directOutput.load(std::memory_order_relaxed) &&
+           !g.surfaceOutFailed && !g.npuPostProcessing && !g.cpuPostProcessing &&
+           g.outWindow != nullptr && g.vk.device != VK_NULL_HANDLE;
+}
+
+void dropSurfaceOut() {     // swapMu held
+    g.surfaceOut.destroy(g.vk);
+    g.surfaceCopyNs.store(0, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> vl(g.vsyncMu);
+    g.latchPhase.reset();
+}
+
+struct Prepared {
+    int index = SurfaceOutput::kFailed;
+    uint32_t ticket = 0;
+};
+
+// Copy a frame into a display buffer ahead of its post time. kFailed = use blitOutputToWindow.
+Prepared prepareSurfaceFrame(const AhbImage &src) {
+    std::lock_guard<std::mutex> lk(g.swapMu);
+    if (!surfaceOutWanted()) return {};
+    if (g.surfaceOut.active() && g.surfaceOut.dead(toNs(State::Clock::now()))) {
+        LOGW("Surface control output: no transaction ever completed, falling back to the swapchain");
+        dropSurfaceOut();
+        g.surfaceOutFailed = true;
+        return {};
+    }
+    if (!g.surfaceOut.active()) {
+        const int64_t period = g.vsyncPeriodNs.load(std::memory_order_relaxed);
+        destroySwapchain();
+        if (!g.surfaceOut.create(g.outWindow, g.outWidth, g.outHeight,
+                                 period > 0 ? static_cast<float>(1e9 / static_cast<double>(period)) : 0.0f)) {
+            g.surfaceOutFailed = true;
+            return {};
+        }
+    }
+    const AhbImage *from = &src;
+    if (gpuWantsPostLsfg()) {
+        const GpuPostProcessConfig cfg{.method = g.gpuMethod, .sharpness = g.gpuSharpness, .strength = g.gpuStrength};
+        const auto scaled = [](uint32_t v) {
+            return std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(v * g.gpuUpscaleFactor)));
+        };
+        if (ensureGpuPostImage(scaled(src.extent.width), scaled(src.extent.height))) {
+            std::lock_guard<std::mutex> ql(g.vk.queueMu);
+            if (g.gpuPost.process(g.vk, src, g.gpuPostImage, cfg)) from = &g.gpuPostImage;
+        }
+    }
+    const int idx = g.surfaceOut.prepare(g.vk, *from);
+    if (idx == SurfaceOutput::kFailed) {
+        LOGW("Surface control output failed, falling back to the swapchain");
+        dropSurfaceOut();
+        g.surfaceOutFailed = true;
+        return {};
+    }
+    if (idx == SurfaceOutput::kNoBuffer) g.surfaceSkips.fetch_add(1, std::memory_order_relaxed);
+    else g.surfaceCopyNs.store(std::max<int64_t>(g.surfaceOut.copyNs(), 1), std::memory_order_relaxed);
+    return {idx, g.surfaceOut.generation()};
+}
+
+void presentSurfaceFrame(const Prepared &p, int64_t captureNs, int64_t lateAfterNs) {
+    std::lock_guard<std::mutex> lk(g.swapMu);
+    if (g.surfaceOut.present(p.index, p.ticket, captureNs, lateAfterNs)) {
+        recordOverlayPost();
+        g.timingSubmitted.fetch_add(1, std::memory_order_relaxed);
+    }
+    g.surfaceOut.collect(g.shownScratch);
+    uint32_t aimed = 0, missed = 0;
+    g.surfaceOut.takeAimed(aimed, missed);
+    if (aimed > 0) {
+        std::lock_guard<std::mutex> vl(g.vsyncMu);
+        g.leadControl.report(aimed, missed);
+        g.statAimed.fetch_add(aimed, std::memory_order_relaxed);
+        g.statMissed.fetch_add(missed, std::memory_order_relaxed);
+    }
+    for (const auto &s : g.shownScratch) {
+        if (s.latchNs > 0) {
+            std::lock_guard<std::mutex> vl(g.vsyncMu);
+            if (g.vsyncTracker.valid()) {
+                g.latchPhase.report(s.latchNs, g.vsyncTracker.lastTickNs(), g.vsyncTracker.periodNs());
+            }
+            if (s.latchNs > s.postNs) {
+                g.postToLatchSumNs.fetch_add(static_cast<uint64_t>(s.latchNs - s.postNs), std::memory_order_relaxed);
+                g.postToLatchCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (s.displayNs <= s.postNs) continue;
+        const uint64_t c = g.timingCount.load(std::memory_order_relaxed);
+        State::TimingResult &r = g.timingResults[c % State::kTimingRing];
+        r.postToDisplayNs = s.displayNs - s.postNs;
+        r.captureToDisplayNs = s.captureNs > 0 && s.displayNs > s.captureNs ? s.displayNs - s.captureNs : -1;
+        r.displayNs = s.displayNs;
+        g.timingCount.store(c + 1, std::memory_order_release);
+    }
+}
+
+void cancelSurfaceFrame(const Prepared &p) {
+    std::lock_guard<std::mutex> lk(g.swapMu);
+    g.surfaceOut.cancel(p.index, p.ticket);
+}
+
+void blitOutputToWindowLocked(const AhbImage &out, bool allowGpuPost) {
     if (g.outWindow == nullptr || out.ahb == nullptr) return;
 
     if (allowGpuPost && gpuWantsPostLsfg()) {
@@ -1507,9 +2227,13 @@ void blitOutputToWindow(const AhbImage &out, bool allowGpuPost = true) {
             .sharpness = g.gpuSharpness,
             .strength = g.gpuStrength,
         };
-        if (ensureGpuPostImage(scaledW, scaledH) &&
-                g.gpuPost.process(g.vk, out, g.gpuPostImage, gpuCfg)) {
-            blitOutputToWindow(g.gpuPostImage, false);
+        bool gpuPostOk = false;
+        if (ensureGpuPostImage(scaledW, scaledH)) {
+            std::lock_guard<std::mutex> ql(g.vk.queueMu);
+            gpuPostOk = g.gpuPost.process(g.vk, out, g.gpuPostImage, gpuCfg);
+        }
+        if (gpuPostOk) {
+            blitOutputToWindowLocked(g.gpuPostImage, false);
             return;
         }
         LOGW("GPU post-process failed; falling back to direct overlay blit");
@@ -1527,9 +2251,12 @@ void blitOutputToWindow(const AhbImage &out, bool allowGpuPost = true) {
     const bool cpuPostActive = g.npuPostProcessing || g.cpuPostProcessing;
     if (kEnableWsiSwapchain && !cpuPostActive && g.vk.hasSwapchain
             && !g.swap.disabledForSession) {
-        std::lock_guard<std::mutex> lock(g.mu);
         if (g.swap.swapchain == VK_NULL_HANDLE) {
+            // Skip frames while waiting: a CPU lock now would bind the window to the slow path for good.
+            if (g.surfaceRetryAtNs != 0 && toNs(State::Clock::now()) < g.surfaceRetryAtNs) return;
+            g.surfaceRetryAtNs = 0;
             if (!createSwapchain()) {
+                if (g.surfaceRetryAtNs != 0) return;
                 // Mark disabled so subsequent blits don't spin on the
                 // failed creation path; use CPU blit for the rest of the
                 // session.
@@ -1577,6 +2304,18 @@ void blitOutputToWindow(const AhbImage &out, bool allowGpuPost = true) {
 
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(out.ahb, &desc);
+    if ((desc.usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK) == 0) {
+        // GPU-only frame: copy it into a buffer the CPU may read.
+        if (g.cpuStaging.extent.width != out.extent.width || g.cpuStaging.extent.height != out.extent.height) {
+            destroyAhbImage(g.vk, g.cpuStaging);
+            if (createAhbImage(g.vk, out.extent.width, out.extent.height, out.format, g.cpuStaging) != kOk) {
+                LOGW("CPU staging buffer failed");
+                return;
+            }
+        }
+        if (blitAhbImageGpu(out, g.cpuStaging, VK_IMAGE_LAYOUT_GENERAL)) blitOutputToWindowLocked(g.cpuStaging, false);
+        return;
+    }
 
     void *srcPtr = nullptr;
     if (AHardwareBuffer_lock(out.ahb,
@@ -1833,13 +2572,13 @@ void workerThread() {
 
         // Wrap the imported AHB (read-only from our perspective) and copy
         // into the oldest input slot on-the-fly.
-        AhbImage src{};
-        const int rc = importAhbImage(g.vk, ahb, src);
-        if (rc != kOk) {
-            LOGW("importAhbImage failed rc=%d", rc);
+        ImportedRef srcRef{};
+        if (!acquireImported(ahb, srcRef)) {
+            LOGW("importAhbImage failed");
             AHardwareBuffer_release(ahb); // release queue-enqueue ref
             continue;
         }
+        const AhbImage &src = *srcRef.img;
 
         // Framegen tracks an internal frameIdx and treats inImg_0 as the
         // "current" frame when frameIdx % 2 == 0, inImg_1 when % 2 == 1
@@ -1897,14 +2636,14 @@ void workerThread() {
             if (!processRealFrameIntoSlot(src, g.inSlot[0]) ||
                     !processRealFrameIntoSlot(src, g.inSlot[1])) {
                 LOGW("bootstrap frame input processing failed");
-                destroyAhbImage(g.vk, src);
+                releaseImported(srcRef);
                 AHardwareBuffer_release(ahb);
                 continue;
             }
         } else {
             if (!processRealFrameIntoSlot(src, g.inSlot[newSlot])) {
                 LOGW("frame input processing failed");
-                destroyAhbImage(g.vk, src);
+                releaseImported(srcRef);
                 AHardwareBuffer_release(ahb);
                 continue;
             }
@@ -1932,7 +2671,7 @@ void workerThread() {
             && g.framesCopied > 1
             && shouldSuppressGeneratedFrames(g.inSlot[prevSlot], g.inSlot[newSlot]);
 
-        destroyAhbImage(g.vk, src);
+        releaseImported(srcRef);
         AHardwareBuffer_release(ahb);
 
         // PROFILE: input copy phase done.
@@ -1994,6 +2733,7 @@ void workerThread() {
             int64_t blitWorkNsThisFrame = 0;
             auto timedBlit = [&blitWorkNsThisFrame, &pendingFrame, &prof](const AhbImage &out) {
                 const auto t0 = State::Clock::now();
+                g.lastPostCaptureNs.store(pendingFrame.captureTimestampNs, std::memory_order_release);
                 blitOutputToWindow(out);
                 const auto t1 = State::Clock::now();
                 blitWorkNsThisFrame += std::chrono::duration_cast<
@@ -2245,11 +2985,540 @@ void workerThread() {
     }
 }
 
+// =============================================================================
+// Optimised pipeline: compute thread + presenter thread
+// =============================================================================
+//
+// The original workerThread() does everything on one thread: import, copy,
+// framegen, wait for the GPU, then *sleep* through the output schedule before it
+// may look at the next capture. While it sleeps nothing is computed, so the GPU
+// idles and any frame whose work exceeds (interval - posting time) overruns.
+//
+// Here the work is split:
+//
+//   computeThread   pops a capture, copies it into the ping-pong slot, runs
+//                   framegen, waits for the GPU, asks PresentScheduler for a
+//                   posting plan and hands a PresentJob to the presenter.
+//   presentThread   owns every post to the overlay; sleeps until each planned
+//                   time and blits. It never waits for the GPU.
+//
+// The two threads share the framegen output buffers and the ping-pong slots, so
+// the compute thread waits (waitPresenter) before it overwrites either:
+//   * a slot may be rewritten once the job that last used it (two jobs ago) is
+//     completely posted,
+//   * the outputs may be rewritten once the previous job's generated frames are
+//     posted (the real frame lives in a slot, not in an output).
+
+constexpr int64_t kGateTimeoutNs = 300'000'000;
+
+inline int64_t toNs(State::Clock::time_point tp) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+}
+
+// Same EMA / outlier logic as the original worker, packaged so the new path can
+// reuse it. update() returns the smoothed source interval in ns (0 = unknown).
+struct CadenceEstimator {
+    int64_t prevTs = 0;
+    bool havePrev = false;
+    double emaNs = 0.0;
+    bool emaInit = false;
+    int outliers = 0;
+    int64_t lastRaw = 0;
+
+    int64_t update(int64_t captureTs, const ShizukuTimingSample &shizuku) {
+        const bool haveDelta = havePrev && captureTs > prevTs;
+        const bool haveShizuku = shizuku.enabled && shizuku.frameTimeNs > 0 &&
+                                 shizuku.timestampNs >= captureTs;
+        int64_t result = 0;
+        if (haveDelta || haveShizuku) {
+            constexpr double minNs = 8.0 * 1'000'000.0;       // 125 Hz floor
+            constexpr double absMaxNs = 1000.0 * 1'000'000.0; // 1 Hz ceiling
+            double raw = haveDelta ? static_cast<double>(captureTs - prevTs)
+                                   : static_cast<double>(shizuku.frameTimeNs);
+            if (raw < minNs) raw = minNs;
+            if (!emaInit) {
+                emaNs = raw;
+                emaInit = true;
+                outliers = 0;
+            } else {
+                const double ratio = static_cast<double>(
+                    g.outlierRatioMicro.load(std::memory_order_relaxed)) / 1'000'000.0;
+                const bool outlier = raw > ratio * emaNs || raw * ratio < emaNs;
+                if (outlier) {
+                    if (++outliers >= 3) { emaNs = raw; outliers = 0; }
+                } else {
+                    const double alpha = static_cast<double>(
+                        g.emaAlphaMicro.load(std::memory_order_relaxed)) / 1'000'000.0;
+                    emaNs = alpha * raw + (1.0 - alpha) * emaNs;
+                    outliers = 0;
+                }
+            }
+            double smooth = emaNs;
+            if (smooth > absMaxNs) smooth = absMaxNs;
+            // User FPS cap: each source frame yields (multiplier+1) outputs.
+            const int capHz = g.targetFpsCapHz.load(std::memory_order_relaxed);
+            if (capHz > 0) {
+                const double capFloorNs = static_cast<double>(g.multiplier + 1) *
+                                          1'000'000'000.0 / static_cast<double>(capHz);
+                if (smooth < capFloorNs) smooth = capFloorNs;
+            }
+            result = static_cast<int64_t>(smooth);
+        } else if (captureTs <= 0) {
+            result = 16'000'000;  // sources without timestamps
+        }
+        prevTs = captureTs;
+        havePrev = captureTs > 0;
+        lastRaw = result;
+        return result;
+    }
+};
+
+// Wait until the presenter has completed `cycleTarget` jobs and posted the
+// generated frames of `gensTarget` jobs. Returns false on timeout/stop.
+bool waitPresenter(uint64_t cycleTarget, uint64_t gensTarget) {
+    std::unique_lock<std::mutex> lk(g.pmu);
+    const auto deadline = State::Clock::now() + std::chrono::nanoseconds(kGateTimeoutNs);
+    const bool ok = g.pdone.wait_until(lk, deadline, [&] {
+        return g.presenterStop ||
+               (g.cycleDoneSeq >= cycleTarget && g.gensDoneSeq >= gensTarget);
+    });
+    if (!ok) g.statGateWaits.fetch_add(1, std::memory_order_relaxed);
+    return ok && !g.presenterStop;
+}
+
+uint64_t pushJob(State::PresentJob &job) {
+    std::lock_guard<std::mutex> lk(g.pmu);
+    job.seq = ++g.jobSeq;
+    g.jobs.push_back(job);
+    g.pcv.notify_one();
+    return job.seq;
+}
+
+// Hash a CPU-readable slot (used when the MediaProjection buffers cannot be
+// locked). Mirrors captureContentHash() but for our own allocation.
+uint32_t slotContentHash(const AhbImage &slot) {
+    return captureContentHash(slot.ahb, nullptr);
+}
+
+void computeThread() {
+    if ((g.opt & kOptSched) != 0) elevateCurrentThread();
+    g.computeTid.store(currentTid(), std::memory_order_release);
+
+    CadenceEstimator cad;
+    g.sched.reset();
+    uint64_t prevSeq = 0;
+    bool hintTried = false;
+
+    struct Acc {
+        int64_t copyNs = 0, presentNs = 0, waitIdleNs = 0, totalNs = 0, queueNs = 0, workNs = 0;
+        uint32_t samples = 0;
+    } acc{};
+    constexpr uint32_t kWindow = 60;
+
+    // Frames captured while shaders compiled may show stale overlay content.
+    {
+        std::unique_lock<std::mutex> lock(g.mu);
+        for (auto &pf : g.pending) {
+            if (pf.ahb) AHardwareBuffer_release(pf.ahb);
+        }
+        g.pending.clear();
+    }
+
+    while (true) {
+        State::PendingFrame pf{};
+        {
+            std::unique_lock<std::mutex> lock(g.mu);
+            g.pendingCv.wait(lock, [] { return g.stopRequested || !g.pending.empty(); });
+            if (g.stopRequested && g.pending.empty()) return;
+            pf = g.pending.front();
+            g.pending.pop_front();
+            // Freshness: a standing queue never drains by itself (supply ==
+            // demand), so skip frames that are already too old for the newest.
+            const int64_t nowNs = toNs(State::Clock::now());
+            while (!g.pending.empty() && cad.lastRaw > 0 &&
+                   PresentScheduler::isStale(nowNs - toNs(pf.queuedAt), cad.lastRaw)) {
+                if (pf.ahb) AHardwareBuffer_release(pf.ahb);
+                pf = g.pending.front();
+                g.pending.pop_front();
+                g.statStaleDrops.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (g.stopRequested) {
+            if (pf.ahb) AHardwareBuffer_release(pf.ahb);
+            return;
+        }
+        AHardwareBuffer *ahb = pf.ahb;
+        if (ahb == nullptr) continue;
+
+        const auto tStart = State::Clock::now();
+        acc.queueNs += toNs(tStart) - toNs(pf.queuedAt);
+
+        ImportedRef srcRef{};
+        if (!acquireImported(ahb, srcRef)) {
+            LOGW("import failed");
+            AHardwareBuffer_release(ahb);
+            continue;
+        }
+        const AhbImage &src = *srcRef.img;
+
+        const bool bootstrap = (g.framesCopied == 0);
+        const bool runFramegen = g.framegenCtxId >= 0 &&
+                                 !g.bypass.load(std::memory_order_relaxed) &&
+                                 !g.framegenAutoDisabled.load(std::memory_order_relaxed);
+        const int newSlot = (g.presentsDone % 2 == 0) ? 0 : 1;
+        const int prevSlot = 1 - newSlot;
+
+        // The slot we are about to overwrite was last shown by the job two back
+        // (or by the previous job in passthrough mode, which reuses one slot).
+        int64_t gateNs = 0;
+        {
+            const auto g0 = State::Clock::now();
+            const uint64_t cycleNeeded = runFramegen ? (prevSeq > 0 ? prevSeq - 1 : 0) : prevSeq;
+            if (cycleNeeded > 0) waitPresenter(cycleNeeded, 0);
+            gateNs += toNs(State::Clock::now()) - toNs(g0);
+        }
+
+        const auto tCopy0 = State::Clock::now();
+        bool copied;
+        if (bootstrap) {
+            // Seed BOTH slots with the first capture: the first interpolation is
+            // then a no-op instead of ghosting against an empty buffer.
+            copied = processRealFrameIntoSlot(src, g.inSlot[0]) &&
+                     processRealFrameIntoSlot(src, g.inSlot[1]);
+        } else {
+            copied = processRealFrameIntoSlot(src, g.inSlot[newSlot]);
+        }
+        const auto tCopy1 = State::Clock::now();
+        if (!copied) {
+            LOGW("frame input processing failed");
+            releaseImported(srcRef);
+            AHardwareBuffer_release(ahb);
+            continue;
+        }
+
+        // Duplicate detection fallback: the capture buffers could not be
+        // CPU-locked at push time, so detect repeats on our own copy.
+        if (g.captureHashLockFailed.load(std::memory_order_relaxed)) {
+            const uint32_t h = slotContentHash(g.inSlot[bootstrap ? 0 : newSlot]);
+            if (h != 0u) {
+                if (!bootstrap && g.lastSlotHashValid && h == g.lastSlotHash) {
+                    releaseImported(srcRef);
+                    AHardwareBuffer_release(ahb);
+                    continue;  // identical to the previous accepted frame
+                }
+                g.lastSlotHash = h;
+                g.lastSlotHashValid = true;
+                g.uniqueCaptures.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        g.framesCopied++;
+        const bool suppressGenerated =
+            g.antiArtifacts.load(std::memory_order_relaxed) && g.framesCopied > 1 &&
+            shouldSuppressGeneratedFrames(g.inSlot[prevSlot], g.inSlot[newSlot]);
+        releaseImported(srcRef);
+        AHardwareBuffer_release(ahb);
+
+        State::PresentJob job{};
+        job.captureTsNs = pf.captureTimestampNs;
+        const int64_t arrivalNs = toNs(pf.queuedAt);
+        const ShizukuTimingSample shizuku = loadShizukuTimingSample();
+        const int64_t interval = cad.update(pf.captureTimestampNs, shizuku);
+
+        if (runFramegen) {
+            // Outputs are rewritten by the generate pass: previous job's
+            // generated frames must be on screen first.
+            {
+                const auto g0 = State::Clock::now();
+                if (prevSeq > 0) waitPresenter(0, prevSeq);
+                gateNs += toNs(State::Clock::now()) - toNs(g0);
+            }
+            if (g.stopRequested) return;
+
+            const auto tPresent0 = State::Clock::now();
+            try {
+                engineSubmit(newSlot);
+            } catch (const std::exception &e) {
+                const char *what = e.what() != nullptr ? e.what() : "(null)";
+                LOGE("presentContext threw: %s", what);
+                const bool lost = std::strstr(what, "error -4") != nullptr ||
+                                  std::strstr(what, "DEVICE_LOST") != nullptr;
+                if (lost && !g.framegenAutoDisabled.load(std::memory_order_relaxed)) {
+                    LOGE("presentContext: VK_ERROR_DEVICE_LOST — auto-disabling framegen for this session");
+                    g.framegenAutoDisabled.store(true, std::memory_order_relaxed);
+                }
+                continue;
+            }
+            const auto tPresent1 = State::Clock::now();
+            if (!engineWait()) continue;
+            const auto tReady = State::Clock::now();
+
+            const int nOut = suppressGenerated ? 1 : static_cast<int>(g.outputs.size()) + 1;
+            const int64_t workNs = (toNs(tCopy1) - toNs(tCopy0)) + (toNs(tReady) - toNs(tPresent0));
+            const int64_t readyNs = toNs(tReady);
+
+            // Display info for thinning / optional tick alignment.
+            int64_t period = 0, tick = 0, latchOffset = 0;
+            int64_t lead = g.vsyncSlackNs.load(std::memory_order_relaxed);
+            bool haveLatch = false;
+            const int64_t surfaceCopy = g.surfaceCopyNs.load(std::memory_order_relaxed);
+            if (g.vsyncPeriodNs.load(std::memory_order_relaxed) > 0) {
+                std::lock_guard<std::mutex> vl(g.vsyncMu);
+                if (g.vsyncTracker.valid()) {
+                    period = g.vsyncTracker.periodNs();
+                    tick = g.vsyncTracker.lastTickNs();
+                    // Direct display: aim at the compositor's own latch, not at the app's draw tick.
+                    haveLatch = surfaceCopy > 0 && g.latchPhase.offset(latchOffset);
+                    if (haveLatch) {
+                        tick += latchOffset;
+                        lead = g.leadControl.leadNs(lead, period);
+                    }
+                }
+            }
+            PresentScheduler::Tunables tun;
+            const int depth = g.queueDepth.load(std::memory_order_relaxed);
+            tun.devMargin = std::clamp(0.5 * static_cast<double>(depth), 1.0, 3.0);
+            // Low latency (depth 2) -> p70, balanced (4) -> p85, smooth (6) -> p97.
+            tun.delayPercentile = std::clamp(0.55 + 0.075 * static_cast<double>(depth), 0.70, 0.97);
+            tun.vsyncLeadNs = lead;
+            g.statLeadNs.store(haveLatch ? lead : 0, std::memory_order_relaxed);
+            // The frame still has to be copied into the display buffer before it can be posted.
+            const int64_t postableNs = readyNs + std::min<int64_t>(surfaceCopy, 4'000'000);
+            tun.cycleLock = (g.opt & kOptCycleLock) != 0;
+            // Same preset mapping as the percentile: tolerate 25 % (low latency) / 15 % / 5 % misses.
+            tun.lockMissLate = std::clamp(1.0 - tun.delayPercentile, 0.05, 0.25);
+            tun.lockMissEarly = 0.4 * tun.lockMissLate;
+            g.sched.setTunables(tun);
+            g.sched.setDisplay(period, tick);
+
+            const PacerPlan plan = g.sched.plan(arrivalNs, readyNs - workNs, postableNs, interval, nOut);
+            if (plan.late) g.statLate.fetch_add(1, std::memory_order_relaxed);
+            if (plan.thinned) g.statThinned.fetch_add(1, std::memory_order_relaxed);
+            g.statPlayoutDelayNs.store(g.sched.playoutDelayNs(), std::memory_order_relaxed);
+            g.statLockShifts.store(g.sched.lockShifts(), std::memory_order_relaxed);
+
+            job.count = plan.count;
+            for (int i = 0; i < plan.count; ++i) {
+                auto &it = job.items[i];
+                const int idx = plan.srcIndex[i];
+                it.atNs = plan.at[i];
+                if (haveLatch) {
+                    // Only posts that really sit on the tick grid say anything about the head start.
+                    const int64_t latch = it.atNs + lead;
+                    const int64_t off = ((latch - tick) % period + period + period / 2) % period - period / 2;
+                    if (std::llabs(off) < 100'000) it.lateAfterNs = latch + period / 2;
+                }
+                if (idx == nOut - 1) {
+                    it.real = true;
+                    it.slot = newSlot;
+                } else {
+                    it.real = false;
+                    it.outIdx = idx;
+                    job.lastGenItem = i;
+                }
+            }
+            if (!suppressGenerated) {
+                g.generatedFrames.fetch_add(g.outputs.size(), std::memory_order_relaxed);
+            }
+            g.presentsDone++;
+            prevSeq = pushJob(job);
+
+            // ADPF: describe this cycle's load to the platform governors.
+            if ((g.opt & kOptSched) != 0) {
+                // The platform lowers clocks when work finishes well inside the target. 70 % of a
+                // 30 fps interval is 23 ms for ~10 ms of work, so the default target allows that;
+                // the boost target asks for the work to finish inside one 120 Hz refresh.
+                const int64_t hintTarget = (g.opt & kOptBoost) != 0
+                    ? std::clamp<int64_t>(interval * 3 / 20, 2'000'000, 5'000'000)
+                    : std::max<int64_t>(interval * 7 / 10, 2'000'000);
+                if (!hintTried && g.presenterTid.load(std::memory_order_acquire) != 0) {
+                    hintTried = true;
+                    const int32_t tids[2] = {g.computeTid.load(), g.presenterTid.load()};
+                    g.hint.open(tids, 2, hintTarget);
+                }
+                if (g.hint.active()) {
+                    g.hint.setTarget(hintTarget);
+                    const int64_t waitIdleNs = toNs(tReady) - toNs(tPresent1);
+                    g.hint.report(std::max<int64_t>(workNs - waitIdleNs, 0), waitIdleNs, workNs);
+                }
+            }
+
+            acc.copyNs += toNs(tCopy1) - toNs(tCopy0);
+            acc.presentNs += toNs(tPresent1) - toNs(tPresent0);
+            acc.waitIdleNs += toNs(tReady) - toNs(tPresent1);
+            acc.workNs += workNs;
+            acc.totalNs += toNs(tReady) - toNs(tStart);
+            acc.samples++;
+        } else {
+            // Passthrough (bypass toggle or framegen unavailable): show the
+            // capture as soon as it is copied.
+            job.count = 1;
+            job.items[0].real = true;
+            job.items[0].slot = bootstrap ? 0 : newSlot;
+            job.items[0].atNs = toNs(State::Clock::now());
+            prevSeq = pushJob(job);
+        }
+
+        if (acc.samples >= kWindow) {
+            const double n = static_cast<double>(acc.samples);
+            const uint64_t hits = g.cacheHits.exchange(0, std::memory_order_relaxed);
+            const uint64_t misses = g.cacheMisses.exchange(0, std::memory_order_relaxed);
+            LOGW("pipe profile (avg over %u): copy=%.2fms present=%.2fms waitIdle=%.2fms work=%.2fms "
+                 "queue=%.2fms playoutDelay=%.2fms | late=%llu staleDrops=%llu thinned=%llu gateTimeouts=%llu "
+                 "import cache %llu/%llu (mult=%d)",
+                 acc.samples, acc.copyNs / n / 1e6, acc.presentNs / n / 1e6, acc.waitIdleNs / n / 1e6,
+                 acc.workNs / n / 1e6, acc.queueNs / n / 1e6,
+                 g.statPlayoutDelayNs.load(std::memory_order_relaxed) / 1e6,
+                 (unsigned long long)g.statLate.load(), (unsigned long long)g.statStaleDrops.load(),
+                 (unsigned long long)g.statThinned.load(), (unsigned long long)g.statGateWaits.load(),
+                 (unsigned long long)hits, (unsigned long long)(hits + misses), g.multiplier);
+            g.profileSnapshotCopyNs.store(acc.copyNs, std::memory_order_relaxed);
+            g.profileSnapshotPresentNs.store(acc.presentNs, std::memory_order_relaxed);
+            g.profileSnapshotWaitIdleNs.store(acc.waitIdleNs, std::memory_order_relaxed);
+            g.profileSnapshotTotalNs.store(acc.totalNs, std::memory_order_relaxed);
+            g.profileSnapshotQueueNs.store(acc.queueNs, std::memory_order_relaxed);
+            g.profileSnapshotSamples.store(acc.samples, std::memory_order_relaxed);
+            acc = Acc{};
+        }
+    }
+}
+
+void presentThread() {
+    if ((g.opt & kOptSched) != 0) elevateCurrentThread();
+    g.presenterTid.store(currentTid(), std::memory_order_release);
+
+    int64_t blitNs = 0, latencyNs = 0;
+    uint32_t blits = 0, cycles = 0;
+    constexpr uint32_t kWindow = 60;
+
+    while (true) {
+        State::PresentJob job;
+        {
+            std::unique_lock<std::mutex> lk(g.pmu);
+            g.pcv.wait(lk, [] { return g.presenterStop || !g.jobs.empty(); });
+            if (g.presenterStop) return;
+            job = g.jobs.front();
+            g.jobs.pop_front();
+        }
+        if (job.lastGenItem < 0) {
+            std::lock_guard<std::mutex> lk(g.pmu);
+            g.gensDoneSeq = std::max(g.gensDoneSeq, job.seq);
+            g.pdone.notify_all();
+        }
+        for (int i = 0; i < job.count; ++i) {
+            const auto &it = job.items[i];
+            const AhbImage &frame = it.real ? g.inSlot[it.slot] : g.outputs[it.outIdx];
+            // Direct display: do the GPU copy now, so that the post at its planned time is only a
+            // transaction, and so that the engine gets its output images back early.
+            const Prepared prepared = prepareSurfaceFrame(frame);
+            const bool viaSurface = prepared.index != SurfaceOutput::kFailed;
+            if (viaSurface && i == job.lastGenItem) {
+                std::lock_guard<std::mutex> lk(g.pmu);
+                g.gensDoneSeq = std::max(g.gensDoneSeq, job.seq);
+                g.pdone.notify_all();
+            }
+            int64_t lateAfterNs = 0;
+            {
+                // Sleep until the planned time; wakes early on shutdown.
+                const auto when = State::Clock::time_point(std::chrono::nanoseconds(it.atNs));
+                if (State::Clock::now() < when) {
+                    lateAfterNs = it.lateAfterNs;  // was ready in time
+                    std::unique_lock<std::mutex> lk(g.pmu);
+                    g.pcv.wait_until(lk, when, [] { return g.presenterStop; });
+                    if (g.presenterStop) {
+                        lk.unlock();
+                        if (prepared.index >= 0) cancelSurfaceFrame(prepared);
+                        return;
+                    }
+                }
+            }
+            const auto t0 = State::Clock::now();
+            g.lastPostCaptureNs.store(job.captureTsNs, std::memory_order_release);
+            if (prepared.index >= 0) presentSurfaceFrame(prepared, job.captureTsNs, lateAfterNs);
+            else if (!viaSurface) blitOutputToWindow(frame);
+            const auto t1 = State::Clock::now();
+            blitNs += toNs(t1) - toNs(t0);
+            if (toNs(t1) > job.captureTsNs) latencyNs += toNs(t1) - job.captureTsNs;
+            ++blits;
+            if (!viaSurface && i == job.lastGenItem) {
+                std::lock_guard<std::mutex> lk(g.pmu);
+                g.gensDoneSeq = std::max(g.gensDoneSeq, job.seq);
+                g.pdone.notify_all();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g.pmu);
+            g.gensDoneSeq = std::max(g.gensDoneSeq, job.seq);
+            g.cycleDoneSeq = std::max(g.cycleDoneSeq, job.seq);
+            g.pdone.notify_all();
+        }
+        if (++cycles >= kWindow) {
+            g.profileSnapshotBlitNs.store(blitNs, std::memory_order_relaxed);
+            g.profileSnapshotLatencyNs.store(latencyNs, std::memory_order_relaxed);
+            g.profileSnapshotBlitCount.store(blits, std::memory_order_relaxed);
+            blitNs = latencyNs = 0;
+            blits = cycles = 0;
+        }
+    }
+}
+
 } // namespace
 
 int initRenderLoop(const char *cacheDir, const RenderLoopConfig &cfg) {
     std::lock_guard<std::mutex> lock(g.mu);
     if (g.initialized) return kRenderLoopAlreadyInit;
+
+    // Latch optimisation flags for the whole session and apply the ones that
+    // must be known before any Vulkan device is created.
+    g.opt = g.optRequested.load(std::memory_order_relaxed);
+    g.pipelineMode = (g.opt & kOptPipeline) != 0;
+    LSFG_Tuning::setHighQueuePriority((g.opt & kOptQueuePrio) != 0);
+    LSFG_Tuning::setBatchedDispatch((g.opt & kOptBatched) != 0);
+    // The first benchmark on an S24 Ultra (Adreno 750, Android 16) showed the session queue was
+    // granted HIGH while the framegen device was refused (VK_ERROR_NOT_PERMITTED), consistent with
+    // a limit on high-priority contexts per process. The framegen chain is the heavy GPU work
+    // (9-15 ms per frame) and the capture copy / blit is tiny, so give the one HIGH slot to framegen.
+    set_session_high_priority(false);
+    g.importCache.clear();
+    g.importCache.reserve(State::kImportCacheCap + 1);
+    g.importTick = 0;
+    g.cacheHits.store(0, std::memory_order_relaxed);
+    g.cacheMisses.store(0, std::memory_order_relaxed);
+    g.cacheHitsTotal.store(0, std::memory_order_relaxed);
+    g.cacheMissesTotal.store(0, std::memory_order_relaxed);
+    g.captureHashLockFailed.store(false, std::memory_order_relaxed);
+    g.lastSlotHash = 0;
+    g.lastSlotHashValid = false;
+    g.statLate.store(0, std::memory_order_relaxed);
+    g.statStaleDrops.store(0, std::memory_order_relaxed);
+    g.statThinned.store(0, std::memory_order_relaxed);
+    g.statGateWaits.store(0, std::memory_order_relaxed);
+    g.statPlayoutDelayNs.store(0, std::memory_order_relaxed);
+    g.statLockShifts.store(0, std::memory_order_relaxed);
+    g.surfaceOutFailed = false;
+    g.surfaceSkips.store(0, std::memory_order_relaxed);
+    g.postToLatchSumNs.store(0, std::memory_order_relaxed);
+    g.postToLatchCount.store(0, std::memory_order_relaxed);
+    g.statLeadNs.store(0, std::memory_order_relaxed);
+    g.statAimed.store(0, std::memory_order_relaxed);
+    g.statMissed.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> vl(g.vsyncMu);
+        g.leadControl.reset();
+    }
+    g.computeTid.store(0, std::memory_order_relaxed);
+    g.presenterTid.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> pl(g.pmu);
+        g.jobs.clear();
+        g.jobSeq = 0;
+        g.gensDoneSeq = 0;
+        g.cycleDoneSeq = 0;
+        g.presenterStop = false;
+    }
+    LOGW("Optimisation flags: 0x%x (importCache=%d pipeline=%d sched=%d queuePrio=%d)",
+         g.opt, (int)((g.opt & kOptImportCache) != 0), (int)((g.opt & kOptPipeline) != 0),
+         (int)((g.opt & kOptSched) != 0), (int)((g.opt & kOptQueuePrio) != 0));
 
     // multiplier in the prefs is the *total* output rate factor (2x = 60fps from 30fps);
     // framegen's generationCount is how many *extra* frames to interpolate per input
@@ -2383,7 +3652,16 @@ int initRenderLoop(const char *cacheDir, const RenderLoopConfig &cfg) {
     // Number of outputs = generationCount, matching framegen "level".
     g.outputs.resize(g.multiplier);
     for (int i = 0; i < g.multiplier; ++i) {
-        rc = createAhbImage(g.vk, renderW, renderH, fmt, g.outputs[i]);
+        // The CPU reads generated frames only for the NPU/CPU filters; GPU filters import them with
+        // an undefined layout, which compressed memory would not survive.
+        const bool gpuOnly = (g.opt & kOptGpuMem) != 0 && !g.npuPostProcessing && !g.cpuPostProcessing &&
+                             !g.gpuPostProcessing && g.vk.hasSwapchain;
+        rc = createAhbImage(g.vk, renderW, renderH, fmt, g.outputs[i],
+                            gpuOnly ? AhbUse::GpuOnly : AhbUse::CpuReadable);
+        if (rc != kOk && gpuOnly) {
+            LOGW("GPU-only output refused (rc=%d), using CPU-readable memory", rc);
+            rc = createAhbImage(g.vk, renderW, renderH, fmt, g.outputs[i]);
+        }
         if (rc != kOk) {
             LOGE("createAhbImage(output %d) failed rc=%d", i, rc);
             shutdownRenderLoop();
@@ -2391,8 +3669,10 @@ int initRenderLoop(const char *cacheDir, const RenderLoopConfig &cfg) {
         }
     }
 
-    g.framegenInitOk = initFramegen(cacheDir);
-    if (g.framegenInitOk) {
+    if (createLsfg4(cacheDir, userFlow)) {
+        g.framegenInitOk = false;  // LSFG 3.1 not initialised, nothing to finalise
+        g.framegenCtxId = 0;       // "framegen available" for the rest of the loop
+    } else if ((g.framegenInitOk = initFramegen(cacheDir))) {
         if (!createFramegenContext()) {
             LOGE("createFramegenContext failed — running in capture-only mode (counter will stay at 0)");
             g.framegenCtxId = -1;
@@ -2406,7 +3686,14 @@ int initRenderLoop(const char *cacheDir, const RenderLoopConfig &cfg) {
 
 
     g.stopRequested = false;
-    g.worker = std::thread(workerThread);
+    if (g.pipelineMode) {
+        // Presenter first so its tid is published before the compute thread
+        // builds the ADPF hint session.
+        g.presenter = std::thread(presentThread);
+        g.worker = std::thread(computeThread);
+    } else {
+        g.worker = std::thread(workerThread);
+    }
     // Do NOT build the swapchain here. At initContext time the overlay's
     // Surface is still owned by the mirror VirtualDisplay producer — it's
     // only detached when setLsfgMode() runs (which retargets the VD to the
@@ -2425,10 +3712,12 @@ int initRenderLoop(const char *cacheDir, const RenderLoopConfig &cfg) {
 }
 
 void setOutputSurface(ANativeWindow *win, uint32_t w, uint32_t h) {
-    std::lock_guard<std::mutex> lock(g.mu);
+    std::scoped_lock lock(g.mu, g.swapMu);
     // Always tear down any prior swapchain first — it holds a VkSurfaceKHR
     // which holds an ANativeWindow reference, and the spec requires the
     // surface outlive the swapchain but be destroyed before the window.
+    dropSurfaceOut();
+    g.surfaceOutFailed = false;
     destroySwapchain();
     if (g.outWindow != nullptr) {
         ANativeWindow_release(g.outWindow);
@@ -2446,13 +3735,18 @@ void setOutputSurface(ANativeWindow *win, uint32_t w, uint32_t h) {
         // Reset the taint so a new window can take the WSI fast path even if
         // a previous one was poisoned for CPU.
         g.windowCpuProducerLocked = false;
+        g.surfaceBusyTries = 0;
+        g.surfaceRetryAtNs = 0;
         // WSI swapchain is only useful when no CPU-side post-process is
         // running. If NPU or CPU filters are on, they need to read/write the
         // pixels on CPU and the CPU blit path handles that; switching to the
         // swapchain would break them because ANativeWindow_lock can't be
         // mixed with Vulkan-side presents on the same surface.
         const bool cpuPostActive = g.npuPostProcessing || g.cpuPostProcessing;
-        if (kEnableWsiSwapchain && !cpuPostActive && g.initialized) {
+        if (g.initialized && surfaceOutWanted()) {
+            // Created by the first frame. A swapchain must not claim the surface before that.
+            LOGW("Output surface attached %ux%u native=%p path=surface control", w, h, static_cast<void *>(win));
+        } else if (kEnableWsiSwapchain && !cpuPostActive && g.initialized) {
             if (createSwapchain()) {
                 LOGW("Output surface attached %ux%u native=%p path=WSI", w, h, static_cast<void *>(win));
             } else {
@@ -2494,7 +3788,13 @@ void pushFrame(AHardwareBuffer *ahb, int64_t timestampNs) {
     // is usually higher than the game's render rate, so consecutive captures
     // often share content. The hash check is ~50-100 μs and runs on the
     // capture thread — doesn't block the worker.
-    const uint32_t hash = captureContentHash(ahb);
+    bool lockFailed = false;
+    const uint32_t hash = g.captureHashLockFailed.load(std::memory_order_relaxed)
+        ? 0u
+        : captureContentHash(ahb, &lockFailed);
+    if (lockFailed && !g.captureHashLockFailed.exchange(true, std::memory_order_relaxed)) {
+        LOGW("capture buffers are not CPU-lockable; duplicate detection moves to the compute thread");
+    }
     if (hash != 0u) {
         std::lock_guard<std::mutex> hashLock(g.captureHashMu);
         if (!g.lastCaptureHashValid) {
@@ -2553,14 +3853,33 @@ void shutdownRenderLoop() {
         std::lock_guard<std::mutex> lock(g.mu);
         g.stopRequested = true;
     }
+    {
+        std::lock_guard<std::mutex> pl(g.pmu);
+        g.presenterStop = true;
+    }
     g.pendingCv.notify_all();
+    g.pcv.notify_all();
+    g.pdone.notify_all();
     if (g.worker.joinable()) g.worker.join();
+    if (g.presenter.joinable()) g.presenter.join();
+    g.hint.close();
+    {
+        std::lock_guard<std::mutex> pl(g.pmu);
+        g.jobs.clear();
+    }
 
     {
         std::lock_guard<std::mutex> lock(g.mu);
         for (const auto &pendingFrame : g.pending) AHardwareBuffer_release(pendingFrame.ahb);
         g.pending.clear();
 
+#ifdef LSFG_HAVE_LSFG4
+        if (g.lsfg4 != nullptr) {
+            g.lsfg4Api.destroy(g.lsfg4);
+            g.lsfg4 = nullptr;
+            g.framegenCtxId = -1;
+        }
+#endif
         if (g.framegenCtxId >= 0) {
             try {
                 if (g.performanceMode) LSFG_3_1P::deleteContext(g.framegenCtxId);
@@ -2593,10 +3912,19 @@ void shutdownRenderLoop() {
         // blit during the next session's shader-compilation window (before
         // setOutputSurface is called).  setOutputSurface always releases the
         // old reference before acquiring the new one, so there is no leak.
-        destroySwapchain();
+        {
+            std::lock_guard<std::mutex> swapLock(g.swapMu);
+            dropSurfaceOut();
+            destroySwapchain();
+            destroyAhbImage(g.vk, g.cpuStaging);
+        }
         g.swapWinW = 0;
         g.swapWinH = 0;
 
+        if (g.vk.device != VK_NULL_HANDLE && g.vk.fn.vkDeviceWaitIdle != nullptr) {
+            g.vk.fn.vkDeviceWaitIdle(g.vk.device);
+        }
+        flushImportCache();
         destroy_session(g.vk);
         g.initialized = false;
         g.generatedFrames.store(0, std::memory_order_relaxed);
@@ -2719,6 +4047,113 @@ void setShizukuTimingEnabled(bool enabled) {
         g.shizukuPacingJitterNs.store(0, std::memory_order_relaxed);
     }
     LOGI("Shizuku timing %s", enabled ? "enabled" : "disabled");
+}
+
+int64_t getLastPostNs() { return g.lastPostNs.load(std::memory_order_acquire); }
+int64_t getLastPostCaptureNs() { return g.lastPostCaptureNs.load(std::memory_order_acquire); }
+
+void setDirectOutput(bool enabled) {
+    g.directOutput.store(enabled, std::memory_order_relaxed);
+}
+
+void setDisplayTimingEnabled(bool enabled) {
+    g.displayTimingEnabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool isDisplayTimingSupported() { return g.vk.hasDisplayTiming; }
+
+uint64_t getDisplayTimingCount() { return g.timingCount.load(std::memory_order_acquire); }
+uint64_t getDisplayTimingSubmitted() { return g.timingSubmitted.load(std::memory_order_relaxed); }
+
+// [supported, submitted, completed, queries, lastVkResult, rawReturned, zeroPresentTime, noMatch]
+uint32_t getDisplayTimingDiag(int64_t *out, uint32_t cap) {
+    constexpr uint32_t kN = 22;
+    if (out == nullptr || cap < kN) return 0;
+    out[12] = static_cast<int64_t>(g.blitCalls.load(std::memory_order_relaxed));
+    out[13] = static_cast<int64_t>(g.blitAcquireNs.load(std::memory_order_relaxed));
+    out[14] = static_cast<int64_t>(g.blitLockNs.load(std::memory_order_relaxed));
+    out[15] = static_cast<int64_t>(g.blitRingNs.load(std::memory_order_relaxed));
+    out[16] = static_cast<int64_t>(g.blitPresentNs.load(std::memory_order_relaxed));
+    out[17] = static_cast<int64_t>(g.blitPrefetchNs.load(std::memory_order_relaxed));
+    out[18] = static_cast<int64_t>(g.blitSubmitNs.load(std::memory_order_relaxed));
+    out[19] = static_cast<int64_t>(g.blitSwapLockNs.load(std::memory_order_relaxed));
+    out[20] = static_cast<int64_t>(g.blitRecordNs.load(std::memory_order_relaxed));
+    out[21] = static_cast<int64_t>(g.blitTailNs.load(std::memory_order_relaxed));
+    out[8] = g.swapImagesCreated.load(std::memory_order_relaxed);
+    out[9] = g.swapImagesRequested.load(std::memory_order_relaxed);
+    out[10] = g.swapMinImages.load(std::memory_order_relaxed);
+    out[11] = static_cast<int64_t>(g.swapExtentWH.load(std::memory_order_relaxed));
+    out[0] = g.vk.hasDisplayTiming ? 1 : 0;
+    out[1] = static_cast<int64_t>(g.timingSubmitted.load(std::memory_order_relaxed));
+    out[2] = static_cast<int64_t>(g.timingCount.load(std::memory_order_relaxed));
+    out[3] = static_cast<int64_t>(g.timingQueries.load(std::memory_order_relaxed));
+    out[4] = g.timingLastResult.load(std::memory_order_relaxed);
+    out[5] = static_cast<int64_t>(g.timingRaw.load(std::memory_order_relaxed));
+    out[6] = static_cast<int64_t>(g.timingZero.load(std::memory_order_relaxed));
+    out[7] = static_cast<int64_t>(g.timingNoMatch.load(std::memory_order_relaxed));
+    return kN;
+}
+
+uint32_t readDisplayTiming(uint64_t from, int64_t *out, uint32_t capEntries) {
+    if (out == nullptr || capEntries == 0) return 0;
+    const uint64_t end = g.timingCount.load(std::memory_order_acquire);
+    uint64_t start = from;
+    if (end > State::kTimingRing && start < end - State::kTimingRing) start = end - State::kTimingRing;
+    if (start >= end) return 0;
+    uint32_t n = 0;
+    for (uint64_t i = start; i < end && n < capEntries; ++i, ++n) {
+        const State::TimingResult &r = g.timingResults[i % State::kTimingRing];
+        out[n * 3 + 0] = r.postToDisplayNs;
+        out[n * 3 + 1] = r.captureToDisplayNs;
+        out[n * 3 + 2] = r.displayNs;
+    }
+    return n;
+}
+
+uint32_t getPipelineStats(int64_t *out, uint32_t cap) {
+    // Layout: [late, staleDrops, thinned, gateTimeouts, playoutDelayNs, pipelineMode,
+    //          sessionQueueHigh, framegenQueueHigh, adpfActive, cacheHits, cacheMisses, optFlags]
+    constexpr uint32_t kN = 25;
+    if (out == nullptr || cap < kN) return 0;
+    out[0] = static_cast<int64_t>(g.statLate.load(std::memory_order_relaxed));
+    out[1] = static_cast<int64_t>(g.statStaleDrops.load(std::memory_order_relaxed));
+    out[2] = static_cast<int64_t>(g.statThinned.load(std::memory_order_relaxed));
+    out[3] = static_cast<int64_t>(g.statGateWaits.load(std::memory_order_relaxed));
+    out[4] = g.statPlayoutDelayNs.load(std::memory_order_relaxed);
+    out[5] = g.pipelineMode ? 1 : 0;
+    out[6] = g.vk.queueHighPriority ? 1 : 0;
+    out[7] = LSFG_Tuning::highQueuePriorityGranted() ? 1 : 0;
+    out[8] = g.hint.active() ? 1 : 0;
+    out[9] = static_cast<int64_t>(g.cacheHitsTotal.load(std::memory_order_relaxed));
+    out[10] = static_cast<int64_t>(g.cacheMissesTotal.load(std::memory_order_relaxed));
+    out[11] = static_cast<int64_t>(g.opt);
+    out[12] = LSFG_Tuning::highQueuePriorityStatus();
+    {
+        std::lock_guard<std::mutex> vl(g.vsyncMu);
+        out[13] = g.vsyncTracker.valid() ? g.vsyncTracker.periodNs() : 0;
+    }
+    out[14] = static_cast<int64_t>(g.statLockShifts.load(std::memory_order_relaxed));
+    out[15] = g.lsfg4 != nullptr ? 1 : 0;
+    out[16] = g.lsfg4 != nullptr ? -1 : LSFG_Tuning::lastGpuTimeNs();
+    out[17] = g.lsfg4 != nullptr ? 0 : static_cast<int64_t>(LSFG_Tuning::graphStats());
+    out[18] = g.surfaceCopyNs.load(std::memory_order_relaxed);
+    out[19] = static_cast<int64_t>(g.surfaceSkips.load(std::memory_order_relaxed));
+    out[20] = static_cast<int64_t>(g.postToLatchSumNs.load(std::memory_order_relaxed));
+    out[21] = static_cast<int64_t>(g.postToLatchCount.load(std::memory_order_relaxed));
+    out[22] = g.statLeadNs.load(std::memory_order_relaxed);
+    out[23] = static_cast<int64_t>(g.statAimed.load(std::memory_order_relaxed));
+    out[24] = static_cast<int64_t>(g.statMissed.load(std::memory_order_relaxed));
+    return kN;
+}
+
+void setOptimizationFlags(uint32_t flags) {
+    g.optRequested.store(flags & kOptKnown, std::memory_order_relaxed);
+}
+
+void reportVsync(int64_t frameTimeNs) {
+    std::lock_guard<std::mutex> lk(g.vsyncMu);
+    g.vsyncTracker.setNominalPeriod(g.vsyncPeriodNs.load(std::memory_order_relaxed));
+    g.vsyncTracker.report(frameTimeNs);
 }
 
 void reportShizukuTiming(int64_t timestampNs,

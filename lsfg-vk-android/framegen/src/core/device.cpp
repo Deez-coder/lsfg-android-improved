@@ -5,7 +5,9 @@
 #include "core/image.hpp"
 #include "core/instance.hpp"
 #include "common/exception.hpp"
+#include "lsfg_tuning.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -56,6 +58,15 @@ const std::vector<const char*> requiredExtensions = {
 
 namespace {
 
+// See public/lsfg_tuning.hpp. Atomics: written from the JNI thread, read while
+// the device is created on the init thread.
+std::atomic<bool> gWantHighQueuePriority{true};
+std::atomic<bool> gHighQueuePriorityGranted{false};
+std::atomic<int> gHighQueuePriorityStatus{0};
+std::atomic<bool> gBatched{true};
+std::atomic<int64_t> gGpuTimeNs{-1};
+std::atomic<uint32_t> gGraphStats{0};
+
 bool hasExtension(const std::vector<VkExtensionProperties>& extensions, const char* name) {
     for (const auto& extension : extensions) {
         if (std::strcmp(extension.extensionName, name) == 0) return true;
@@ -64,6 +75,34 @@ bool hasExtension(const std::vector<VkExtensionProperties>& extensions, const ch
 }
 
 } // namespace
+
+void LSFG_Tuning::setHighQueuePriority(bool enable) {
+    gWantHighQueuePriority.store(enable, std::memory_order_relaxed);
+}
+
+void LSFG_Tuning::setBatchedDispatch(bool enable) {
+    gBatched.store(enable, std::memory_order_relaxed);
+    // New session: do not report the previous engine's numbers as this one's.
+    gGpuTimeNs.store(-1, std::memory_order_relaxed);
+    gGraphStats.store(0, std::memory_order_relaxed);
+}
+bool LSFG_Tuning::batchedDispatch() { return gBatched.load(std::memory_order_relaxed); }
+int64_t LSFG_Tuning::lastGpuTimeNs() { return gGpuTimeNs.load(std::memory_order_relaxed); }
+uint32_t LSFG_Tuning::graphStats() { return gGraphStats.load(std::memory_order_relaxed); }
+void LSFG_Tuning::detail::reportGpuTimeNs(int64_t ns) {
+    gGpuTimeNs.store(ns, std::memory_order_relaxed);
+}
+void LSFG_Tuning::detail::reportGraphStats(uint32_t dispatches, uint32_t steps) {
+    gGraphStats.store(dispatches << 16 | (steps & 0xFFFFU), std::memory_order_relaxed);
+}
+
+int LSFG_Tuning::highQueuePriorityStatus() {
+    return gHighQueuePriorityStatus.load(std::memory_order_relaxed);
+}
+
+bool LSFG_Tuning::highQueuePriorityGranted() {
+    return gHighQueuePriorityGranted.load(std::memory_order_relaxed);
+}
 
 const Image& Device::getFallbackDescriptorImage() const {
     return *this->fallbackDescriptorImage;
@@ -151,6 +190,18 @@ Device::Device(const Instance& instance, uint64_t deviceUUID) {
     if (hasRobustness2) {
         enabledExtensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     }
+
+    // Global queue priority (see public/lsfg_tuning.hpp). The extension is only
+    // enabled when present; it is dropped again below if the driver refuses
+    // the HIGH request at vkCreateDevice time.
+    const bool hasGlobalPriority = gWantHighQueuePriority.load(std::memory_order_relaxed) &&
+        hasExtension(availableExtensions, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
+    if (hasGlobalPriority) {
+        enabledExtensions.push_back(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
+    }
+    gHighQueuePriorityStatus.store(
+        !gWantHighQueuePriority.load(std::memory_order_relaxed) ? 0
+            : (hasGlobalPriority ? 0 : 2), std::memory_order_relaxed);
 
     // The compute chain (BarrierBuilder, external acquire/release) calls
     // vkCmdPipelineBarrier2. That entry point is core in Vulkan 1.3 and comes
@@ -463,13 +514,18 @@ Device::Device(const Instance& instance, uint64_t deviceUUID) {
         .pNext = featureChainHead,
         .features = enabledCoreFeatures,
     };
-    const VkDeviceQueueCreateInfo computeQueueDesc{
+    VkDeviceQueueGlobalPriorityCreateInfoEXT globalPriority{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT,
+        .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT,
+    };
+    VkDeviceQueueCreateInfo computeQueueDesc{
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .pNext = hasGlobalPriority ? &globalPriority : nullptr,
         .queueFamilyIndex = *computeFamilyIdx,
         .queueCount = 1,
         .pQueuePriorities = &queuePriority
     };
-    const VkDeviceCreateInfo deviceCreateInfo{
+    VkDeviceCreateInfo deviceCreateInfo{
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &enabledFeatures2,
         .queueCreateInfoCount = 1,
@@ -481,8 +537,68 @@ Device::Device(const Instance& instance, uint64_t deviceUUID) {
     };
     VkDevice deviceHandle{};
     res = vkCreateDevice(*physicalDevice, &deviceCreateInfo, nullptr, &deviceHandle);
+    bool prioGranted = hasGlobalPriority && res == VK_SUCCESS;
+    if (hasGlobalPriority) {
+        gHighQueuePriorityStatus.store(res == VK_SUCCESS ? 1 : static_cast<int>(res),
+                                       std::memory_order_relaxed);
+    }
+    if (hasGlobalPriority && (res != VK_SUCCESS || deviceHandle == VK_NULL_HANDLE)) {
+        const VkResult firstRes = res;
+        LSFG_FRAMEGEN_LOGW("HIGH queue priority refused on family %u (rc=%d)",
+                           *computeFamilyIdx, (int)firstRes);
+        // This code historically picks the LAST compute-capable family, while the capture
+        // session picks the FIRST - and on an S24 Ultra (Adreno 750, Android 16) the session was
+        // granted HIGH where this device was refused. Try HIGH on the first compute family
+        // before giving up on priority altogether. Everything downstream reads
+        // *computeFamilyIdx, so switching it here is consistent.
+        std::optional<uint32_t> firstCompute;
+        for (uint32_t i = 0; i < familyCount; ++i) {
+            if (queueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { firstCompute = i; break; }
+        }
+        // DISABLED: on the S24 Ultra this made the output collapse into a thin strip with ~100 ms latency
+        // (framegen then shares the game's graphics family). Kept for investigation only.
+        constexpr bool kTryFirstComputeFamily = false;
+        if (kTryFirstComputeFamily && firstCompute && *firstCompute != *computeFamilyIdx) {
+            computeQueueDesc.queueFamilyIndex = *firstCompute;
+            deviceHandle = VK_NULL_HANDLE;
+            res = vkCreateDevice(*physicalDevice, &deviceCreateInfo, nullptr, &deviceHandle);
+            if (res == VK_SUCCESS && deviceHandle != VK_NULL_HANDLE) {
+                LSFG_FRAMEGEN_LOGI("HIGH queue priority granted on first compute family %u (was %u)",
+                                   *firstCompute, *computeFamilyIdx);
+                computeFamilyIdx = *firstCompute;
+                prioGranted = true;
+                gHighQueuePriorityStatus.store(3, std::memory_order_relaxed);
+            } else {
+                LSFG_FRAMEGEN_LOGW("HIGH queue priority also refused on family %u (rc=%d)",
+                                   *firstCompute, (int)res);
+                computeQueueDesc.queueFamilyIndex = *computeFamilyIdx;
+                deviceHandle = VK_NULL_HANDLE;
+                res = firstRes;
+            }
+        }
+    }
+    if (hasGlobalPriority && !prioGranted) {
+        // Typical: VK_ERROR_NOT_PERMITTED_EXT / INITIALIZATION_FAILED when the
+        // process may not use HIGH. Retry once with the default priority.
+        LSFG_FRAMEGEN_LOGW("retrying with default priority on family %u", *computeFamilyIdx);
+        for (auto it = enabledExtensions.begin(); it != enabledExtensions.end(); ++it) {
+            if (std::strcmp(*it, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) == 0) {
+                enabledExtensions.erase(it);
+                break;
+            }
+        }
+        computeQueueDesc.pNext = nullptr;
+        deviceCreateInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size());
+        deviceCreateInfo.ppEnabledExtensionNames = enabledExtensions.data();
+        deviceHandle = VK_NULL_HANDLE;
+        res = vkCreateDevice(*physicalDevice, &deviceCreateInfo, nullptr, &deviceHandle);
+        prioGranted = false;
+    }
     if (res != VK_SUCCESS || deviceHandle == VK_NULL_HANDLE)
         throw LSFG::vulkan_error(res, "Failed to create logical device");
+    gHighQueuePriorityGranted.store(prioGranted, std::memory_order_relaxed);
+    LSFG_FRAMEGEN_LOGI("Framegen queue priority: %s",
+        prioGranted ? "HIGH (VK_EXT_global_priority)" : "default");
 
     volkLoadDevice(deviceHandle);
 
@@ -525,6 +641,11 @@ Device::Device(const Instance& instance, uint64_t deviceUUID) {
     this->computeFamilyIdx = *computeFamilyIdx;
     this->physicalDevice = *physicalDevice;
     this->nullDescriptorSupported = hasRobustness2;
+    if (queueFamilies[*computeFamilyIdx].timestampValidBits >= 36) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(*physicalDevice, &props);
+        this->timestampPeriod = props.limits.timestampPeriod;
+    }
     this->device = std::shared_ptr<VkDevice>(
         new VkDevice(deviceHandle),
         [](VkDevice* device) {

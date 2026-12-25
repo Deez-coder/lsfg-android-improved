@@ -8,6 +8,7 @@
 #include "core/sampler.hpp"
 #include "core/shadermodule.hpp"
 #include "core/device.hpp"
+#include "core/dispatchgraph.hpp"
 
 #include <vulkan/vulkan_core.h>
 
@@ -67,7 +68,9 @@ namespace LSFG::Core {
         DescriptorSet& operator=(DescriptorSet&&) noexcept = default;
         ~DescriptorSet() = default;
     private:
+        friend class DescriptorSetUpdateBuilder;
         std::shared_ptr<VkDescriptorSet> descriptorSet;
+        std::shared_ptr<ImageAccesses> accesses;
     };
 
     ///

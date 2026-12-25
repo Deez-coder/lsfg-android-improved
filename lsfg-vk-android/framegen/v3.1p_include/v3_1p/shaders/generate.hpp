@@ -40,13 +40,15 @@ namespace LSFG_3_1P::Shaders {
         ///
         Generate(Vulkan& vk,
             Core::Image inImg1, Core::Image inImg2,
-            Core::Image inImg3, Core::Image inImg4, Core::Image inImg5,
+            std::vector<Core::Image> inImgs3, std::vector<Core::Image> inImgs4,
+            std::vector<Core::Image> inImgs5,
             const std::vector<int>& fds, VkFormat format);
 
         /// From pre-allocated output images (Android AHB path).
         Generate(Vulkan& vk,
             Core::Image inImg1, Core::Image inImg2,
-            Core::Image inImg3, Core::Image inImg4, Core::Image inImg5,
+            std::vector<Core::Image> inImgs3, std::vector<Core::Image> inImgs4,
+            std::vector<Core::Image> inImgs5,
             std::vector<Core::Image> outImgs);
 
         ///
@@ -74,7 +76,8 @@ namespace LSFG_3_1P::Shaders {
         std::vector<GeneratePass> passes;
 
         Core::Image inImg1, inImg2;
-        Core::Image inImg3, inImg4, inImg5;
+        // One per pass, or a single one shared by all passes.
+        std::vector<Core::Image> inImgs3, inImgs4, inImgs5;
         std::vector<Core::Image> outImgs;
     };
 

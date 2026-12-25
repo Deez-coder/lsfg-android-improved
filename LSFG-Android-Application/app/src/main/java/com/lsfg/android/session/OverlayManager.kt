@@ -12,6 +12,8 @@ import android.view.Choreographer
 import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceControl
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
@@ -55,6 +57,22 @@ class OverlayManager(private val ctx: Context) {
     private var root: FrameLayout? = null
     private var textureView: TextureView? = null
     private var producerSurface: Surface? = null
+
+    /** False in direct-display mode: the SurfaceView owns its Surface, we must not release it. */
+    private var ownsProducerSurface = true
+
+    /** Builds the picture layer: false = TextureView, true = SurfaceView (Direct display). */
+    private var displayViewFactory: ((Boolean) -> View)? = null
+    @Volatile
+    private var currentDisplayView: View? = null
+
+    /** True when the picture layer is a SurfaceView, false for TextureView, null before show(). */
+    fun isDirectView(): Boolean? = currentDisplayView?.let { it is SurfaceView }
+
+    /** Which picture layer currently has a valid surface: -1 none, 0 TextureView, 1 SurfaceView. */
+    @Volatile
+    var surfaceReadyMode: Int = -1
+        private set
     private var hostWindowManager: WindowManager? = null
     private var fpsView: TextView? = null
     private var graphView: FrameGraphView? = null
@@ -64,6 +82,7 @@ class OverlayManager(private val ctx: Context) {
     private var insetsListener: Any? = null
     private var internalInsetsListener: Any? = null
     private var frameLoopCallback: Choreographer.FrameCallback? = null
+    private var vsyncLoopCallback: Any? = null
     private var surfaceTextureUpdateCount = 0
 
     @Volatile
@@ -179,6 +198,15 @@ class OverlayManager(private val ctx: Context) {
             x = 0
             y = 0
             alpha = 1.0f
+            // Refresh-rate votes for the overlay's own window layer. The only vote used to be
+            // Surface.setFrameRate on the SurfaceTexture-backed producer surface, which is not a
+            // SurfaceFlinger layer, so on an adaptive-refresh panel (Samsung "Adaptive") nothing
+            // asked for the high mode and the panel could sit at 60 Hz while we posted 120 fps.
+            if (requestedRefreshRateHz > 0f) preferredRefreshRate = requestedRefreshRateHz
+            if (Build.VERSION.SDK_INT >= 35) {
+                // Android 15+ lowers the rate of "balanced" windows by default.
+                runCatching { setFrameRatePowerSavingsBalanced(false) }
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -208,7 +236,23 @@ class OverlayManager(private val ctx: Context) {
         // before the first frame arrives so the loading status text remains
         // visible against the underlying app instead of a black slab.
         val layout = FrameLayout(ctx)
+        if (Build.VERSION.SDK_INT >= 35 && requestedRefreshRateHz > 0f) {
+            runCatching {
+                // Category HIGH instead of an exact rate: on the S24 Ultra the compositor registered the
+                // exact 120 Hz request (dumpsys SurfaceFlinger showed frameRate 120, category Default)
+                // yet Samsung's policy kept the panel at 60 Hz outside touch boosts. The category path
+                // is handled separately by the scheduler and may be treated differently.
+                layout.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH)
+            }.onFailure { Log.w(TAG, "View.setRequestedFrameRate failed", it) }
+        }
+        // Both display views are built by local functions so the benchmark can swap between them
+        // while the session runs (see switchDisplayMode).
+        fun buildTextureView(): TextureView {
         val tex = TextureView(ctx)
+        if (Build.VERSION.SDK_INT >= 35 && requestedRefreshRateHz > 0f) {
+            runCatching { tex.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH) }
+                .onFailure { Log.w(TAG, "TextureView.setRequestedFrameRate failed", it) }
+        }
         // Must be false: isOpaque=true signals the hardware composer that the
         // layer is always opaque, causing HWC to skip compositing underlying
         // layers (the game) for VirtualDisplay/MediaProjection output.  With
@@ -228,13 +272,21 @@ class OverlayManager(private val ctx: Context) {
 
                 // Pin the producer-side buffer size to the physical screen so the
                 // VirtualDisplay's frames don't get scaled by the consumer.
-                st.setDefaultBufferSize(screenW, screenH)
+                // Use the CURRENT screen size: the overlay is created while the app is still in
+                // portrait, so the size captured at show() is stale after the game rotates. A
+                // portrait buffer on a landscape window made the output render at 1080x2340 and get
+                // stretched back (benchmark swapchain line), costing horizontal resolution.
+                val (bufW, bufH) = realScreenSize()
+                st.setDefaultBufferSize(bufW, bufH)
                 val s = Surface(st)
                 producerSurface = s
+                ownsProducerSurface = true
                 syncOverlayGeometry()
                 requestMaxRefreshRate(s)
                 Log.i(TAG, "TextureView surface available ${width}x${height} valid=${s.isValid} hwAccel=${tex.isHardwareAccelerated}")
                 if (s.isValid) {
+                    surfaceReadyMode = 0
+                    runCatching { NativeBridge.setDirectOutput(false) }
                     surfaceReadyListener?.invoke(s, overlayWidth, overlayHeight)
                 }
                 // Drive TextureView redraws explicitly via Choreographer. On some
@@ -248,7 +300,8 @@ class OverlayManager(private val ctx: Context) {
             }
 
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                st.setDefaultBufferSize(screenW, screenH)
+                val (bufW, bufH) = realScreenSize()
+                st.setDefaultBufferSize(bufW, bufH)
                 val s = producerSurface
                 syncOverlayGeometry()
                 if (s != null) {
@@ -262,6 +315,7 @@ class OverlayManager(private val ctx: Context) {
 
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                 Log.i(TAG, "TextureView surface destroyed")
+                surfaceReadyMode = -1
                 stopFrameLoop()
                 surfaceLostListener?.invoke()
                 runCatching { producerSurface?.release() }
@@ -274,12 +328,64 @@ class OverlayManager(private val ctx: Context) {
             }
 
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                // What the display pipeline really received (used by the benchmark).
+                com.lsfg.android.benchmark.DisplayStats.record(System.nanoTime())
                 val n = ++surfaceTextureUpdateCount
                 if (n <= 30 || n % 60 == 0) {
                     Log.d(TAG, "onSurfaceTextureUpdated #$n")
                 }
             }
         }
+        return tex
+        }
+        // Experimental direct-display path: a SurfaceView is its own SurfaceFlinger layer, so
+        // posted buffers go straight to the compositor instead of through the UI thread and
+        // RenderThread (TextureView). Selected by the "Direct display" preference.
+        fun buildSurfaceView(): SurfaceView {
+            val v = SurfaceView(ctx)
+            v.holder.setFormat(PixelFormat.TRANSLUCENT)
+            if (Build.VERSION.SDK_INT >= 35 && requestedRefreshRateHz > 0f) {
+                runCatching { v.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH) }
+            }
+            v.holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    // Exclude the window and this child layer from MediaProjection so the
+                    // overlay is never captured back (feedback loop).
+                    installSkipScreenshot(layout)
+                    runCatching { applySkipScreenshot(v.surfaceControl) }
+                        .onFailure { Log.w("lsfg-vk-loop", "skip-screenshot on SurfaceView layer failed: ${it.message}") }
+                    producerSurface = holder.surface
+                    ownsProducerSurface = false
+                    syncOverlayGeometry()
+                    requestMaxRefreshRate(holder.surface)
+                    Log.i(TAG, "Direct display: SurfaceView surface created valid=${holder.surface.isValid}")
+                    startFrameLoop(null)
+                }
+
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    syncOverlayGeometry()
+                    val s = holder.surface
+                    requestMaxRefreshRate(s)
+                    Log.i(TAG, "Direct display: SurfaceView surface ${width}x${height} valid=${s.isValid}")
+                    if (s.isValid) {
+                        surfaceReadyMode = 1
+                        runCatching { NativeBridge.setDirectOutput(true) }
+                        surfaceReadyListener?.invoke(s, overlayWidth, overlayHeight)
+                    }
+                }
+
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    Log.i(TAG, "Direct display: SurfaceView surface destroyed")
+                    surfaceReadyMode = -1
+                    stopFrameLoop()
+                    surfaceLostListener?.invoke()
+                    producerSurface = null
+                }
+            })
+            return v
+        }
+        displayViewFactory = { direct -> if (direct) buildSurfaceView() else buildTextureView() }
+        val displayView: View = displayViewFactory!!(LsfgPreferences(ctx).directDisplay)
         val fps = TextView(ctx).apply {
             text = ""
             setTextColor(Color.WHITE)
@@ -289,7 +395,7 @@ class OverlayManager(private val ctx: Context) {
             visibility = View.GONE
         }
         layout.addView(
-            tex,
+            displayView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -404,7 +510,37 @@ class OverlayManager(private val ctx: Context) {
         benchmarkPanel = benchPanel
         benchmarkLabel = benchLabel
         benchmarkBar = benchBar
-        textureView = tex
+        currentDisplayView = displayView
+        textureView = displayView as? TextureView
+    }
+
+    /**
+     * Swaps the picture layer between TextureView and SurfaceView (Direct display) while the
+     * overlay window stays up. Used by the benchmark to A/B the two paths in one session.
+     * Main thread only. The surface lifecycle callbacks re-attach the native output by
+     * themselves, exactly as after a rotation; poll [displayReadyMode] to know when it is done.
+     */
+    fun switchDisplayMode(direct: Boolean) {
+        val r = root ?: return
+        val factory = displayViewFactory ?: return
+        val cur = currentDisplayView
+        // Already the right kind of view: never rebuild it (even while its surface is being
+        // recreated by a rotation), that only adds surface churn.
+        if (cur != null && (cur is SurfaceView) == direct) return
+        stopFrameLoop()
+        if (cur != null) runCatching { r.removeView(cur) }
+        textureView = null
+        val nv = factory(direct)
+        r.addView(
+            nv, 0,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        currentDisplayView = nv
+        textureView = nv as? TextureView
+        Log.i(TAG, "Display mode switched to ${if (direct) "SurfaceView (direct)" else "TextureView"}")
     }
 
     /**
@@ -509,10 +645,14 @@ class OverlayManager(private val ctx: Context) {
             runCatching { wm.removeView(r) }
         }
         runCatching { NativeBridge.setVsyncPeriodNs(0L) }
-        runCatching { producerSurface?.release() }
+        if (ownsProducerSurface) runCatching { producerSurface?.release() }
         producerSurface = null
+        ownsProducerSurface = true
         root = null
         textureView = null
+        currentDisplayView = null
+        displayViewFactory = null
+        surfaceReadyMode = -1
         fpsView = null
         graphView = null
         benchmarkPanel = null
@@ -639,6 +779,16 @@ class OverlayManager(private val ctx: Context) {
                 Surface.CHANGE_FRAME_RATE_ALWAYS,
             )
         }.onFailure { Log.w(TAG, "setFrameRate(${requestedRefreshRateHz}Hz) failed", it) }
+    }
+
+    /** Physical screen size right now (rotation-aware); falls back to the last known overlay size. */
+    private fun realScreenSize(): Pair<Int, Int> {
+        val wm = hostWindowManager ?: return overlayWidth to overlayHeight
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        return if (dm.widthPixels > 0 && dm.heightPixels > 0) dm.widthPixels to dm.heightPixels
+        else overlayWidth to overlayHeight
     }
 
     private fun syncOverlayGeometry() {
@@ -832,12 +982,48 @@ class OverlayManager(private val ctx: Context) {
         }
     }
 
-    private fun startFrameLoop(tex: TextureView) {
+    /** Marks one SurfaceControl layer (and its children) as skipped by MediaProjection capture. */
+    private fun applySkipScreenshot(sc: SurfaceControl) {
+        val txn = SurfaceControl.Transaction()
+        val method = txn.javaClass.getMethod(
+            "setSkipScreenshot",
+            SurfaceControl::class.java,
+            Boolean::class.javaPrimitiveType,
+        )
+        method.invoke(txn, sc, true)
+        txn.apply()
+        Log.i("lsfg-vk-loop", "applySkipScreenshot: SurfaceView layer excluded from MediaProjection")
+    }
+
+    /** [tex] is null in direct-display mode: only the vsync report is needed there. */
+    private fun startFrameLoop(tex: TextureView?) {
         stopFrameLoop()
+        if (Build.VERSION.SDK_INT >= 33) {
+            // Same loop through the vsync callback, which also hands over the frame timeline: the
+            // system's expected on-screen time for this frame. The TextureView latch (recorded later
+            // in the same frame's traversal) uses it to estimate post -> display latency.
+            val cb = object : Choreographer.VsyncCallback {
+                override fun onVsync(data: Choreographer.FrameData) {
+                    if (vsyncLoopCallback !== this) return
+                    runCatching {
+                        com.lsfg.android.benchmark.DisplayStats.expectedPresentNs =
+                            data.preferredFrameTimeline.expectedPresentationTimeNanos
+                    }
+                    runCatching { NativeBridge.reportVsync(data.frameTimeNanos) }
+                    tex?.invalidate()
+                    Choreographer.getInstance().postVsyncCallback(this)
+                }
+            }
+            vsyncLoopCallback = cb
+            Choreographer.getInstance().postVsyncCallback(cb)
+            return
+        }
         val cb = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
                 if (frameLoopCallback === this) {
-                    tex.invalidate()
+                    // Feed the real vsync cadence to the native presenter (period + phase).
+                    runCatching { NativeBridge.reportVsync(frameTimeNanos) }
+                    tex?.invalidate()
                     Choreographer.getInstance().postFrameCallback(this)
                 }
             }
@@ -851,6 +1037,11 @@ class OverlayManager(private val ctx: Context) {
         frameLoopCallback = null
         if (cb != null) {
             Choreographer.getInstance().removeFrameCallback(cb)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            val vcb = vsyncLoopCallback
+            vsyncLoopCallback = null
+            if (vcb is Choreographer.VsyncCallback) Choreographer.getInstance().removeVsyncCallback(vcb)
         }
     }
 
